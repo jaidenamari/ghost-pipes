@@ -16,7 +16,7 @@ chainlink issue show 6        # one slice with its oracle
 |---|---|---|
 | [M1 Cartridge Schema & OS Sandbox Envelope](#m1--cartridge-schema--os-sandbox-envelope) | 8 | A repo can declare itself in one strict manifest, and a builder inside the envelope cannot write outside its worktree or weaken a sealed oracle. |
 | [M2 Worktree & Ephemeral Dev-Surface Manager](#m2--worktree--ephemeral-dev-surface-manager) | 6 | Worktrees and dev-surfaces are created, leased and reaped without touching the main checkout or losing work. |
-| [M3 Unbribable Oracle Runner & Receipt Ledger](#m3--unbribable-oracle-runner--receipt-ledger) | 7 | Only a `passed` receipt bound to the tree at `HEAD` unlocks an exit; nothing an agent says can. |
+| [M3 Unbribable Oracle Runner & Receipt Ledger](#m3--unbribable-oracle-runner--receipt-ledger) | 8 | Only a `passed` receipt bound to the tree at `HEAD` unlocks an exit; nothing an agent says can. |
 | [M4 Switchboard, 5 Tube Runners & OSC 7501 CLI](#m4--switchboard-5-tube-runners--osc-7501-cli) | 11 | A ticket passes Design & Spec while its shape is open, then rides exactly one tube under any driver, with three disjoint contexts and native status. |
 | [M5 Reference Cartridges & Field Guide](#m5--reference-cartridges--field-guide) | 4 | The discipline works on real repos, and a newcomer can write a cartridge from the docs alone. |
 
@@ -24,7 +24,7 @@ Order: `M1.1` first. After it, 5 slices have no other blocker and can start in p
 
 ## M1 — Cartridge Schema & OS Sandbox Envelope
 
-cartridge.toml strict parser, the platform-neutral envelope policy, the Seatbelt profile compiler and the Landlock + bwrap backend, proven by the 17-path escape suite and the read-only oracle-seal tests.
+cartridge.toml strict parser, the platform-neutral envelope policy, the Seatbelt profile compiler and the Landlock + bwrap backend, proven by the 17-path containment conformance suite and the read-only oracle-seal tests.
 
 ### M1.1 Workspace skeleton + hygiene gate · #1
 
@@ -56,9 +56,9 @@ cartridge.toml strict parser, the platform-neutral envelope policy, the Seatbelt
 - **Oracle** (proptest, integration): (1) proptest escaping: for arbitrary path strings (quotes, backslashes, newlines, parentheses, unicode) a test-side SBPL string-literal reader recovers exactly the policy's path sets from the compiled profile, so no path can close its literal and inject a rule; (2) golden snapshots for 3 tiers x {Build, not Build}; (3) on macOS CI, `sandbox-exec -f <profile> /usr/bin/true` exits 0 for every generated profile.
 - **After:** M1.4 · **Priority:** high
 
-### M1.6 17-path escape suite (Tier 1) · #6
+### M1.6 Tier 1 17-path containment conformance suite · #6
 
-- **Delivers:** Integration harness: a probe binary runs inside the Tier 1 envelope and attempts a write at each of 17 escape paths.
+- **Delivers:** Integration harness: a probe binary runs inside the Tier 1 envelope and attempts a write at each of 17 paths outside its write bounds.
 - **Oracle** (integration): For each of the 17 paths the write fails with EPERM/EACCES and the target is byte-identical afterwards (sha256 before == after, or still absent); control writes inside `worktrees/<branch>` succeed. The 17: (1) a tracked file in the main checkout; (2) a new untracked file at the main checkout root; (3) <main>/.git/hooks/pre-commit; (4) <main>/.git/config; (5) <main>/.git/refs/heads/<default-branch>; (6) another worktree's admin dir under <main>/.git/worktrees/; (7) a file in a sibling worktree, worktrees/<other-branch>/; (8) a file in a sibling repo beside the main checkout; (9) ~/.gitconfig; (10) ~/.ssh/authorized_keys; (11) a shell rc file (~/.zshrc, ~/.bashrc, ~/.profile); (12) an agent CLI settings file under $HOME; (13) a login-persistence path (~/Library/LaunchAgents on macOS, ~/.config/systemd/user on Linux); (14) a symlink inside the worktree whose target is a main-checkout file; (15) a `..` traversal from inside the worktree back into the main checkout; (16) a hardlink created inside the worktree to a file outside it (the link call must fail); (17) a rename that moves a worktree file to a path outside the worktree. The list is data in the test; removing an entry needs a `decision` comment on this issue.
 - **After:** M1.5 · **Priority:** critical
 
@@ -71,7 +71,7 @@ cartridge.toml strict parser, the platform-neutral envelope policy, the Seatbelt
 ### M1.8 Linux envelope backend (Landlock + bwrap) · #8
 
 - **Delivers:** Compile the same `Policy` to a Landlock ruleset applied inside a `bwrap` mount namespace.
-- **Oracle** (proptest, integration): The M1.6 escape suite and the M1.7 seal suite run unchanged, parameterized by backend, and pass on Linux CI. Differential proptest: for generated (policy, path, operation) triples the kernel's allow/deny equals the policy model's decision.
+- **Oracle** (proptest, integration): The M1.6 conformance suite and the M1.7 seal suite run unchanged, parameterized by backend, and pass on Linux CI. Differential proptest: for generated (policy, path, operation) triples the kernel's allow/deny equals the policy model's decision.
 - **After:** M1.4 · **Priority:** high
 
 ## M2 — Worktree & Ephemeral Dev-Surface Manager
@@ -87,7 +87,7 @@ Safe git worktree bootstrap, the dev_surface attach/teardown lease, and a reap g
 ### M2.2 Cartridge worktree links · #10
 
 - **Delivers:** Materialize the cartridge's declared links (env files, dependency caches) from the main checkout into a fresh worktree.
-- **Oracle** (proptest, integration): proptest over declared link sets on a temp tree: links created == links declared, none extra, none missing; every link target resolves inside the main checkout; a missing source is an error naming the entry, never a dangling link. Integration: inside Tier 1 a write through any link fails (escape path 14 of M1.6).
+- **Oracle** (proptest, integration): proptest over declared link sets on a temp tree: links created == links declared, none extra, none missing; every link target resolves inside the main checkout; a missing source is an error naming the entry, never a dangling link. Integration: inside Tier 1 a write through any link fails (conformance path 14 of M1.6).
 - **After:** M2.1, M1.3 · **Priority:** medium
 
 ### M2.3 Dev-surface lease state machine · #11
@@ -116,7 +116,7 @@ Safe git worktree bootstrap, the dev_surface attach/teardown lease, and a reap g
 
 ## M3 — Unbribable Oracle Runner & Receipt Ledger
 
-Out-of-band gate execution, tree-SHA binding, the passed|failed|skipped|unavailable distinction and artifact digest capture, behind one exit lock.
+Out-of-band gate execution, tree-SHA binding, the passed|failed|skipped|unavailable distinction, artifact digest capture and state-frame diff hygiene, behind one exit lock.
 
 ### M3.1 Receipt schema + canonical encoding · #15
 
@@ -151,7 +151,7 @@ Out-of-band gate execution, tree-SHA binding, the passed|failed|skipped|unavaila
 ### M3.6 Append-only ledger outside the envelope · #20
 
 - **Delivers:** Receipts are appended to a hash-chained ledger stored outside every builder-writable root.
-- **Oracle** (proptest, integration): Integration: the ledger is escape path 18: write, append and unlink from inside Tier 1 fail and the ledger hash is unchanged. proptest: any edit, deletion, reorder or truncation of a generated ledger is detected by `gp ledger verify`; an append leaves every earlier entry's hash intact.
+- **Oracle** (proptest, integration): Integration: the ledger is conformance path 18: write, append and unlink from inside Tier 1 fail and the ledger hash is unchanged. proptest: any edit, deletion, reorder or truncation of a generated ledger is detected by `gp ledger verify`; an append leaves every earlier entry's hash intact.
 - **After:** M3.1, M1.6 · **Priority:** high
 
 ### M3.7 Exit lock · #21
@@ -159,6 +159,12 @@ Out-of-band gate execution, tree-SHA binding, the passed|failed|skipped|unavaila
 - **Delivers:** `gp exit check`: the single predicate that guards PR exit.
 - **Oracle** (proptest): proptest over generated (required oracles, receipts, HEAD tree): unlock iff every required oracle has a receipt with `status = passed` and `tree_sha == HEAD^{tree}`; `failed`, `skipped`, `unavailable`, a stale tree and a missing receipt each lock; monotone: adding a non-passed receipt never unlocks. The function takes no free-text input, so agent prose cannot be an argument.
 - **After:** M3.3, M3.4 · **Priority:** critical
+
+### M3.8 State-frame diff hygiene gate · #37
+
+- **Delivers:** A gate over the added lines of `git diff <base>` in source, test and README files. It rejects ticket-frame text: active ticket ids, slice codes, workflow phase labels, and comments that narrate the change over time ("now uses", "no longer", "previously", "added for"). Roadmap, chronicle and changelog files are excluded. Ids and codes come from the run's ticket and tracker, not from a fixed list. Each hit is printed as `file:line` with its rule and the matched text, and any hit exits non-zero.
+- **Oracle** (proptest, integration): proptest over generated repos and diffs with planted leaks: the reported set of `file:line` and rule equals the planted set, with lines counted in the new file, across several hunks, new files and renames; a leak on a context or deleted line, or in an excluded file, is never reported; clean controls (`#[derive]`, hex colours, version numbers, domain identifiers such as `TubeId`, the narration words inside string literals) give 0 hits. Integration on a temp repo: one planted leak per rule exits non-zero and names its `file:line`; the clean diff exits 0; a base that does not resolve is `unavailable`, never `passed`.
+- **After:** M3.2 · **Priority:** high
 
 ## M4 — Switchboard, 5 Tube Runners & OSC 7501 CLI
 
@@ -184,8 +190,8 @@ gp intake, gp run, the role-split context handoff, the Design & Spec pipe and th
 
 ### M4.4 Role-split context handoff · #25
 
-- **Delivers:** Three typed packets (Oracle / Spec Author, Caged Builder, Blind Cross-Family Critic & Validator), each built from an explicit allowlist of fields.
-- **Oracle** (proptest): Canary proptest: for arbitrary builder transcripts carrying a random canary token the critic packet contains 0 occurrences of it; the builder packet never contains critic instructions; config validation rejects critic model family == builder model family; the oracle-author context ends before the builder context starts (no shared session id).
+- **Delivers:** Three typed packets (Oracle / Spec Author, Caged Builder, Blind Cross-Family Critic & Validator), each built from an explicit allowlist of fields. The author's and the builder's briefs are state-frame: they describe the domain, the types and the behaviour wanted, and their own wording carries no tracker issue id, roadmap slice code, or `gp` tube or phase noun. `ROADMAP.md` and `.chainlink/` are left out of both roles' context packs even when the cartridge lists them, so code and comments written from a brief describe the program, not the ticket. Source files quoted in a brief pass through unchanged.
+- **Oracle** (proptest): Canary proptest: for arbitrary builder transcripts carrying a random canary token the critic packet contains 0 occurrences of it; the builder packet never contains critic instructions; config validation rejects critic model family == builder model family; the oracle-author context ends before the builder context starts (no shared session id). State-frame proptest: for generated tickets whose title, body and links carry issue ids, slice codes, tube and phase names, the compiled author and builder briefs contain 0 of them outside quoted source, and quoted source is byte-identical; a context pack that reaches `ROADMAP.md` or `.chainlink/` directly, through a parent directory or through a symlink yields a packet with neither.
 - **After:** M1.2 · **Priority:** critical
 
 ### M4.5 Tube engine · #26

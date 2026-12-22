@@ -1688,6 +1688,49 @@ fn the_smallest_cartridge_has_one_exit_oracle_and_defaults_everywhere_else() {
     assert_eq!(parse_str(MINIMAL), Ok(want));
 }
 
+/// The slug limit is 32 bytes: every named table takes 32 and refuses 33.
+#[test]
+fn a_name_of_32_bytes_is_accepted_and_one_of_33_is_refused() {
+    use KeySegment::Index as I;
+    let k = key;
+    let longest = "a".repeat(32);
+    let too_long = "a".repeat(33);
+    let document = |inspector: &str, exit: &str, renderer: &str| {
+        format!(
+            "schema = 1\n\
+             [[inspectors]]\nname = \"{inspector}\"\nargv = [\"a\"]\n\
+             [[oracle.exit]]\nname = \"{exit}\"\nargv = [\"a\"]\n\
+             [artifacts]\ndir = \"d\"\n\
+             [[artifacts.renderers]]\nname = \"{renderer}\"\nkinds = [\"flow\"]\n"
+        )
+    };
+    let accepted = parse_str(&document(&longest, &longest, &longest)).expect("32 bytes is a slug");
+    assert_eq!(accepted.inspectors[0].name, longest);
+    assert_eq!(accepted.exit_oracle[0].name, longest);
+    for (text, path, line) in [
+        (
+            document(&too_long, "b", "c"),
+            vec![k("inspectors"), I(0), k("name")],
+            3,
+        ),
+        (
+            document("a", &too_long, "c"),
+            vec![k("oracle"), k("exit"), I(0), k("name")],
+            6,
+        ),
+        (
+            document("a", "b", &too_long),
+            vec![k("artifacts"), k("renderers"), I(0), k("name")],
+            11,
+        ),
+    ] {
+        assert_eq!(
+            parse_str(&text),
+            error(invalid(ValueRejection::MalformedName), &path, line)
+        );
+    }
+}
+
 #[test]
 fn any_toml_spelling_of_the_same_data_is_the_same_cartridge() {
     let otherwise = r#"# Comments, dotted keys, inline tables, literal strings, multi-line arrays.

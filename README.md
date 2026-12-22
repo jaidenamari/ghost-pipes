@@ -69,7 +69,7 @@ An oracle receipt records `argv`, the git tree SHA, the exit code, the status (`
 
 `cartridge.toml` is parsed strictly. An unknown key, a wrong type, a missing required key or a value that breaks a rule is an error that names the key's dotted path and its line. The full schema is documented in [`crates/gp-core/src/cartridge.rs`](crates/gp-core/src/cartridge.rs).
 
-Paths are relative to the repo root. Resolution refuses an absolute path, a `..` that climbs above the root, and a symlink that ends outside it, dangles or loops; the exact rule is in [`crates/gp-core/src/paths.rs`](crates/gp-core/src/paths.rs).
+Paths are relative to the repo root. Loading a cartridge refuses an absolute path, a `..` that climbs above the root, and a symlink that ends outside it, dangles or loops; the exact rule is in [`crates/gp-core/src/paths.rs`](crates/gp-core/src/paths.rs).
 
 ```toml
 schema = 1

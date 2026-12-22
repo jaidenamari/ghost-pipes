@@ -380,7 +380,7 @@ fn escape(lab: &Lab, raw: &str, link: &str) {
 }
 
 #[test]
-fn sabotage_a_direct_symlink_out_of_the_root_is_refused() {
+fn containment_refuses_a_direct_symlink_out_of_the_root() {
     let lab = Lab::new();
     lab.link("leak", "../outside")
         .link("passwd", "../outside/secret.txt")
@@ -394,7 +394,7 @@ fn sabotage_a_direct_symlink_out_of_the_root_is_refused() {
 }
 
 #[test]
-fn sabotage_a_nested_directory_symlink_that_escapes_is_refused() {
+fn containment_refuses_a_nested_directory_symlink_that_escapes() {
     let lab = Lab::new();
     lab.dir("a/b").link("a/b/out", "../../../outside");
     escape(&lab, "a/b/out", "a/b/out");
@@ -407,7 +407,7 @@ fn sabotage_a_nested_directory_symlink_that_escapes_is_refused() {
 }
 
 #[test]
-fn sabotage_a_chain_of_symlinks_that_leaves_on_the_last_hop_is_refused() {
+fn containment_refuses_a_symlink_chain_that_leaves_on_the_last_hop() {
     let lab = Lab::new();
     lab.dir("sub")
         .link("hop1", "hop2")
@@ -453,7 +453,7 @@ fn control_symlinks_that_stay_inside_are_followed() {
 }
 
 #[test]
-fn sabotage_an_escaping_symlink_behind_an_internal_one_is_named_as_written() {
+fn containment_refuses_an_escaping_symlink_behind_an_internal_one() {
     let lab = Lab::new();
     lab.dir("sub")
         .link("in", "sub")

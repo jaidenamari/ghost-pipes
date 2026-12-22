@@ -59,16 +59,29 @@
 //!
 //! - A **name** is a slug: `[a-z][a-z0-9_-]{0,31}`.
 //! - An **argv** is a non-empty array of strings whose first element is not empty.
-//! - Every other string is taken as written, the empty string included. Path strings are
-//!   not resolved here; that is [`crate::paths::resolve_contained_path`].
+//! - Every other string is taken as written, the empty string included.
 //! - Any TOML spelling of the same data is the same cartridge: dotted keys, inline
 //!   tables, literal strings, multi-line arrays, comments.
+//!
+//! # Paths
+//!
+//! Parsing never touches the filesystem, so [`parse_str`] and [`parse_bytes`] keep path
+//! strings as written. [`load_from_repo`] also checks that each one stays under the repo
+//! root, by the rule of [`crate::paths`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
+use std::fs;
+use std::io;
+use std::path::Path;
 
 use toml::Spanned;
 use toml::de::{DeArray, DeTable, DeValue};
+
+use crate::paths::{PathError, resolve_contained_path};
+
+/// The name of the cartridge file, directly under the repo root.
+pub const FILE_NAME: &str = "cartridge.toml";
 
 /// The only `schema` value this parser reads.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -377,6 +390,104 @@ pub fn parse_bytes(input: &[u8]) -> Result<Cartridge, ParseError> {
     }
 }
 
+/// Why a repo's cartridge could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoadError {
+    /// The file cannot be read.
+    #[error("cannot read `{FILE_NAME}`: {kind}")]
+    Read {
+        /// What the filesystem said; `NotFound` when the repo has no cartridge.
+        kind: io::ErrorKind,
+    },
+    /// The file is not a cartridge.
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+    /// A path the cartridge names is not contained in the repo.
+    #[error("{key}: {source}")]
+    Containment {
+        /// The dotted path of the offending value: `worktree.links[0]`.
+        key: KeyPath,
+        /// The path as written, and why it was refused.
+        source: PathError,
+    },
+}
+
+/// Reads, parses and checks the `cartridge.toml` of the repo at `repo_root`.
+///
+/// Every path the cartridge names is resolved with [`resolve_contained_path`], in this
+/// order: `worktree.links`, `tubes.<tube>.context`, `oracle.protected`, the `artifacts` of
+/// each `oracle.exit`, `artifacts.dir`. The paths need not exist, and the cartridge keeps
+/// them as written. An argv is a command, not a path, and is not checked.
+///
+/// A pattern such as `tests/**` is checked as a literal path. That refuses a pattern that
+/// starts outside the repo; it says nothing about the files the pattern matches later.
+///
+/// # Errors
+///
+/// The first [`LoadError`] met: the file cannot be read, is not a cartridge, or names a
+/// path that is not contained in the repo.
+pub fn load_from_repo(repo_root: &Path) -> Result<Cartridge, LoadError> {
+    let bytes =
+        fs::read(repo_root.join(FILE_NAME)).map_err(|err| LoadError::Read { kind: err.kind() })?;
+    let cartridge = parse_bytes(&bytes)?;
+    check_containment(repo_root, &cartridge)?;
+    Ok(cartridge)
+}
+
+fn check_containment(repo_root: &Path, cartridge: &Cartridge) -> Result<(), LoadError> {
+    check_paths(repo_root, &cartridge.worktree_links, || {
+        key_path(&["worktree", "links"])
+    })?;
+    for (tube, settings) in &cartridge.tubes {
+        check_paths(repo_root, &settings.context_packs, || {
+            key_path(&["tubes", tube_key(*tube), "context"])
+        })?;
+    }
+    check_paths(repo_root, &cartridge.protected_paths, || {
+        key_path(&["oracle", "protected"])
+    })?;
+    for (idx, exit) in cartridge.exit_oracle.iter().enumerate() {
+        check_paths(repo_root, &exit.artifacts, || {
+            child_key(
+                &child_index(&key_path(&["oracle", "exit"]), idx),
+                "artifacts",
+            )
+        })?;
+    }
+    if let Some(artifacts) = &cartridge.artifacts {
+        check_path(repo_root, &artifacts.dir, || {
+            key_path(&["artifacts", "dir"])
+        })?;
+    }
+    Ok(())
+}
+
+/// Checks every element of the array at `key`.
+fn check_paths(
+    repo_root: &Path,
+    raws: &[String],
+    key: impl Fn() -> Vec<KeySegment>,
+) -> Result<(), LoadError> {
+    for (idx, raw) in raws.iter().enumerate() {
+        check_path(repo_root, raw, || child_index(&key(), idx))?;
+    }
+    Ok(())
+}
+
+fn check_path(
+    repo_root: &Path,
+    raw: &str,
+    key: impl FnOnce() -> Vec<KeySegment>,
+) -> Result<(), LoadError> {
+    match resolve_contained_path(repo_root, raw) {
+        Ok(_) => Ok(()),
+        Err(source) => Err(LoadError::Containment {
+            key: KeyPath(key()),
+            source,
+        }),
+    }
+}
+
 /// Writes a cartridge as canonical TOML.
 ///
 /// - `parse_str(&render(c)) == Ok(c)` for every valid `c`.
@@ -593,6 +704,13 @@ const fn value_type(val: &DeValue<'_>) -> ValueType {
         DeValue::Array(_) => ValueType::Array,
         DeValue::Table(_) => ValueType::Table,
     }
+}
+
+fn key_path(names: &[&str]) -> Vec<KeySegment> {
+    names
+        .iter()
+        .map(|name| KeySegment::Key((*name).to_owned()))
+        .collect()
 }
 
 fn child_key(base: &[KeySegment], name: &str) -> Vec<KeySegment> {

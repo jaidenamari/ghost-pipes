@@ -113,3 +113,29 @@ The first sabotage fixtures are specified next, before the code they will catch 
 - Nothing calls containment when a cartridge is loaded: `parse_str` keeps path strings as written, and `resolve_contained_path` is a separate call. Whatever loads a cartridge from disk has to make it.
 - The 33-byte slug deserves a fixed example, not a lucky draw.
 - On a case-insensitive filesystem `relative` keeps the case as written and `absolute` has the case on disk. Policy code should compare `absolute`.
+
+## 002 — Loading Checks the Paths (2026-12-22)
+
+This entry closes two gaps listed under 001. The numbers were measured in this repo, on macOS, at default proptest case counts.
+
+### Closed
+
+- **Containment at load.** `cartridge::load_from_repo` reads `cartridge.toml` under the repo root, parses it, and resolves every path it names: `worktree.links`, `tubes.<tube>.context`, `oracle.protected`, the `artifacts` of each exit oracle, `artifacts.dir`. The first refusal is `LoadError::Containment`, with the dotted key and the `PathError`. An argv is a command and is not checked.
+- **The 33-byte slug.** A fixed example takes a 32-byte name and refuses a 33-byte one for inspectors, exit oracles and renderers.
+
+53 tests pass, 6 more than before. 9 mutants were tried and all 9 failed a test: the slug limit at 31 and at 33, containment removed, each of the five path fields skipped in turn, and a wrong array index in the error key. The limit at 33 had survived in 001.
+
+### Ticket-frame text
+
+An agent that is handed a ticket writes comments about the ticket: slice codes, phase names, "now does X". 001 removed that text by hand. Two slices are to remove the cause and catch the rest:
+
+- `M4.4` keeps it out of what agents read. The author's and the builder's briefs carry no issue ids, slice codes, or tube and phase nouns, and their context packs leave out `ROADMAP.md` and `.chainlink/`.
+- `M3.8`, a new slice, catches it in what agents write: a gate over the added lines of the diff. The roadmap now has 37 slices.
+
+Neither is built. `M1.6` is renamed to the Tier 1 17-path containment conformance suite; its 17 paths are unchanged.
+
+### Still open
+
+- A pattern is checked as a literal path. `../**` is refused, but whatever expands `tests/**` has to resolve each match again.
+- `load_from_repo` follows `cartridge.toml` itself if that file is a symlink, even out of the repo. The paths inside it are still held to the repo root.
+- The check holds for the moment of loading. A symlink made afterwards is not seen, so code that writes through a cartridge path has to resolve it again.
