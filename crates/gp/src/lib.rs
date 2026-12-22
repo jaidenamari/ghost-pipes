@@ -4,12 +4,20 @@
 //! see [`run`] for the exit codes and output streams.
 
 use std::ffi::OsString;
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use gp_core::policy::{Phase, Tier};
+use gp_core::cartridge::{Cartridge, LoadError, load_from_repo};
+use gp_core::policy::{Layout, Phase, Policy, Tier, build_policy};
+use gp_core::seatbelt::compile_sbpl;
+
+#[cfg(unix)]
+mod caged;
+
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+const SETUP_EXIT_CODE: u8 = 125;
 
 /// Ghost Pipes: a standalone CLI spine for multi-agent engineering loops.
 #[derive(Debug, Parser)]
@@ -107,6 +115,8 @@ where
 ///   Nothing is sealed, created or run.
 /// - On Tier 1 and 2 the program's `TMPDIR` is a fresh scratch directory.
 /// - In the build phase the protected paths are sealed while the program runs.
+/// - `SIGHUP`, `SIGINT`, `SIGQUIT` and `SIGTERM` do not end `gp`: they are passed on to the
+///   program, and `gp` goes on waiting for it.
 /// - However the program ends, sealed modes are restored and the profile and the scratch
 ///   directory are removed.
 /// - The exit code is the program's own, or 128 + *n* when signal *n* ended it. When the cage
@@ -114,6 +124,67 @@ where
 ///   the reason goes to stderr, and the exit code is 125.
 #[must_use]
 pub fn cage(args: &CageArgs) -> ExitCode {
-    let _ = args;
-    unimplemented!()
+    match cage_inner(args) {
+        Ok(code) => code,
+        Err(message) => {
+            let _ = writeln!(io::stderr(), "gp cage: {message}");
+            ExitCode::from(SETUP_EXIT_CODE)
+        }
+    }
+}
+
+fn cage_inner(args: &CageArgs) -> Result<ExitCode, String> {
+    if args.program.is_empty() {
+        return Err("missing program to run".to_owned());
+    }
+    let home_dir = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or("HOME is not set")?;
+    let cartridge = load_cartridge(&args.worktree, &args.repo)?;
+
+    if args.print_policy {
+        let (_, profile) = profile_of(args, cartridge.as_ref(), home_dir, None)?;
+        write!(io::stdout(), "{profile}")
+            .map_err(|err| format!("failed to write profile: {err}"))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    #[cfg(unix)]
+    if Path::new(SANDBOX_EXEC).is_file() {
+        return caged::run(args, cartridge.as_ref(), home_dir);
+    }
+    Err(format!("{SANDBOX_EXEC} is not available on this platform"))
+}
+
+/// The cartridge of the worktree, else that of the repo, else none.
+fn load_cartridge(worktree: &Path, repo: &Path) -> Result<Option<Cartridge>, String> {
+    for dir in [worktree, repo] {
+        match load_from_repo(dir) {
+            Ok(cartridge) => return Ok(Some(cartridge)),
+            Err(LoadError::Read {
+                kind: io::ErrorKind::NotFound,
+            }) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(None)
+}
+
+/// The policy `args` ask for, and the profile it compiles to.
+fn profile_of(
+    args: &CageArgs,
+    cartridge: Option<&Cartridge>,
+    home_dir: PathBuf,
+    scratch_dir: Option<PathBuf>,
+) -> Result<(Policy, String), String> {
+    let layout = Layout {
+        repo_root: args.repo.clone(),
+        worktree: args.worktree.clone(),
+        home_dir,
+        scratch_dir,
+    };
+    let policy =
+        build_policy(args.tier, args.phase, cartridge, &layout).map_err(|err| err.to_string())?;
+    let profile = compile_sbpl(&policy).map_err(|err| err.to_string())?;
+    Ok((policy, profile))
 }

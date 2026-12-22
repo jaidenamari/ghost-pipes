@@ -139,3 +139,45 @@ Neither is built. `M1.6` is renamed to the Tier 1 17-path containment conformanc
 - A pattern is checked as a literal path. `../**` is refused, but whatever expands `tests/**` has to resolve each match again.
 - `load_from_repo` follows `cartridge.toml` itself if that file is a symlink, even out of the repo. The paths inside it are still held to the repo root.
 - The check holds for the moment of loading. A symlink made afterwards is not seen, so code that writes through a cartridge path has to resolve it again.
+
+## 003 — A Cage Judges Names, Not Files (2026-12-22)
+
+**State of the repo:** `M1.4` to `M1.7` are built: the write-scope policy, the Seatbelt compiler, the Tier 1 containment suite, the phase-locked seal, and `gp cage` over them. 92 tests pass on macOS with `PROPTEST_CASES=2000` (39 new: 12 policy, 6 profile, 6 seal, 4 containment, 11 CLI; 11 of them properties). `cargo fmt` and `cargo clippy -D warnings` are clean. The test files are byte-identical to the commit that introduced them.
+
+Everything below was measured here, on macOS, with the real `sandbox-exec`.
+
+### What the kernel does
+
+- **The last matching rule decides.** The profile is `(allow default)`, `(deny file-write*)`, allow the devices, allow the write subpaths, deny the protected subpaths, deny them again as literals. Moving the deny rules above the allow leaves every protected path writable, and two live tests fail.
+- **Seatbelt matches the resolved path.** A temporary directory is `/var/folders/…` by name and `/private/var/folders/…` in a rule, so a rule written with the first never matches. Every policy path is canonical, and the program's `TMPDIR` is the canonical scratch directory.
+- **Held without a rule of their own.** A hard link to a protected file, or to a file outside the write scope, is refused (`ln: Operation not permitted`). So are case variants on a case-insensitive volume (`TESTS/a.rs`, `.git/HOOKS`, `CARTRIDGE.TOML`).
+- `(subpath "")` is refused by `sandbox-exec` itself, exit 65.
+
+### Found in review and closed
+
+- **A signal ended `gp` before it cleaned up.** `SIGTERM`, `SIGINT` or `SIGHUP` sent to `gp` alone left `cartridge.toml` at `444`, `tests` at `555`, and the profile and scratch directory behind. `gp` now catches the four terminating signals before it seals and passes them on to the program. Afterwards: modes `644`/`755`, nothing left behind, exit code the program's own or `143`.
+- **Unsealing followed a planted symlink.** `chmod` follows symlinks. With a protected directory renamed away and a symlink left in its place, restoring the recorded modes took a file under `$HOME` from `600` to `644` and a directory from `700` to `755`. A recorded path that is no longer its own canonical path is now left alone and reported.
+- **A literal `*` in a file name.** The matcher took a `*` in the name as a literal before trying the wildcard, so `tests/*b` did not match a file named `*ab` and that file stayed unprotected. Wildcards are now tried first.
+- A name that is not UTF-8 was skipped by wildcard matching, so nothing protected it. It now matches, and the profile compiler refuses the path. Read from the code, not measured: APFS refuses to create such a name.
+
+The four files came to 1189 lines as built and are 1005 lines now, in five: `policy.rs` 363, `seatbelt.rs` 117, `seal.rs` 184, and the CLI's `lib.rs` 190 and `caged.rs` 151.
+
+### Mutants
+
+14 single-line mutants, each against `cargo test --workspace` at default case counts. 11 failed a test: deny ignored by `allows_write`, `.git/hooks` left out, `cartridge.toml` left out, deny rules before allow, `"` not escaped, control characters let through, files sealed `644`, symlinks followed while sealing, modes not restored (twice, in the library and in the CLI), and the wildcard order.
+
+3 survived:
+
+- Dropping the Tier 1 check that the worktree does not hold the repo. The `.git` check behind it refuses every layout the tests draw; only a `.git` symlinked out of the repo tells them apart.
+- Dropping the symlink check in unseal, and dropping the signal forwarding. Both fixes above have no test. They were checked by script only.
+
+### Still open
+
+- **Renaming a directory above a protected path gets around both walls.** With `deep/tests/**` protected at Tier 1: `mv deep d2`, `chmod u+w`, append, `mv d2 deep` exits 0 and the file is changed. The rules name `deep/tests`; under `d2` nothing matches, and the mode is the program's to change. The same move works on a Tier 2 worktree inside the repo (its `cartridge.toml` edited) and on `.git` itself (`mv .git .g`, write `.g/hooks/pre-commit`, move back). A protected directory at the top of a Tier 1 worktree is safe, since the directory above the worktree is not writable: there `mv` and `chmod` are refused.
+- **A protected entry that is a symlink.** The rule is written for where the link points. The link itself can be removed and a writable directory made in its place. The same holds for a symlinked `.git/hooks`.
+- Closing these takes rules the tests do not allow today: a deny of unlink and rename, as a literal, on every directory from a protected path up to the first one that is not writable, and on a symlinked entry itself. `seatbelt_props` requires every rule to be `file-write*` and the deny set to be exactly `deny_write`.
+- At Tier 2 `.git/config` is writable, so `core.hooksPath` can point hooks at any writable directory.
+- In the default phase `cartridge.toml` is writable. A program run before the build phase can empty `oracle.protected`.
+- The seal is recorded in memory only. `SIGKILL` on `gp` leaves the modes sealed, with nothing on disk to restore them from.
+- Between the symlink check and the `chmod` in unseal there is a window. Nothing else runs in the worktree by then unless the program left a process behind.
+- Blocks that set their own `cases` (48 to 512) are not raised by `PROPTEST_CASES`.

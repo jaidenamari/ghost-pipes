@@ -35,11 +35,13 @@
 //!   any number of them; it names the paths that match when the policy is built.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use crate::cartridge::Cartridge;
-use crate::paths::PathError;
+use crate::cartridge::{Cartridge, FILE_NAME};
+use crate::paths::{PathError, PathRejection, resolve_contained_path};
 
 /// How far a program's writes may reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -131,8 +133,55 @@ pub fn build_policy(
     cartridge: Option<&Cartridge>,
     layout: &Layout,
 ) -> Result<Policy, PolicyError> {
-    let _ = (tier, phase, cartridge, layout);
-    unimplemented!()
+    let repo_root = canonical_dir(&layout.repo_root)?;
+    let worktree = canonical_dir(&layout.worktree)?;
+    let home_dir = canonical_dir(&layout.home_dir)?;
+    let scratch_dir = layout
+        .scratch_dir
+        .as_deref()
+        .map(canonical_dir)
+        .transpose()?;
+
+    let mut write = BTreeSet::new();
+    let mut deny_write = BTreeSet::new();
+    let mut scratch_write = None;
+
+    if tier != Tier::Tier0 {
+        let git_dir = canonicalize_existing(&repo_root.join(".git"));
+        check_not_exposing(&worktree, &home_dir)?;
+        if tier == Tier::Tier1 {
+            check_not_exposing(&worktree, &repo_root)?;
+            check_not_exposing(&worktree, &git_dir)?;
+        }
+        if worktree.starts_with(&git_dir) {
+            return Err(PolicyError::Exposes {
+                path: worktree,
+                excluded: git_dir,
+            });
+        }
+        if tier == Tier::Tier2 {
+            check_not_exposing(&repo_root, &home_dir)?;
+            deny_write.insert(canonicalize_existing(&git_dir.join("hooks")));
+            write.insert(repo_root.clone());
+        }
+        scratch_write =
+            scratch_dir.filter(|dir| scratch_allowed(dir, &repo_root, &home_dir, &worktree));
+        write.insert(worktree.clone());
+    }
+
+    if phase == Phase::Build {
+        deny_write.insert(resolve_contained_path(&worktree, FILE_NAME)?.absolute);
+        for entry in cartridge.map_or(&[][..], |cartridge| cartridge.protected_paths.as_slice()) {
+            deny_write.extend(resolve_protected_entry(&worktree, entry)?);
+        }
+    }
+
+    Ok(Policy {
+        read: BTreeSet::from([worktree, repo_root]),
+        write,
+        deny_write,
+        scratch_write,
+    })
 }
 
 impl Policy {
@@ -144,7 +193,171 @@ impl Policy {
     /// relative or holds `..` is never writable.
     #[must_use]
     pub fn allows_write(&self, canonical_path: &Path) -> bool {
-        let _ = canonical_path;
-        unimplemented!()
+        let covers = |base: &PathBuf| canonical_path.starts_with(base);
+        canonical_path.is_absolute()
+            && !canonical_path
+                .components()
+                .any(|part| part == Component::ParentDir)
+            && self.write.iter().chain(&self.scratch_write).any(covers)
+            && !self.deny_write.iter().any(covers)
     }
+}
+
+fn canonical_dir(path: &Path) -> Result<PathBuf, PolicyError> {
+    let unavailable = |kind| PolicyError::Unavailable {
+        path: path.to_path_buf(),
+        kind,
+    };
+    let canonical = fs::canonicalize(path).map_err(|err| unavailable(err.kind()))?;
+    match fs::metadata(&canonical) {
+        Ok(meta) if meta.is_dir() => Ok(canonical),
+        Ok(_) => Err(unavailable(io::ErrorKind::NotADirectory)),
+        Err(err) => Err(unavailable(err.kind())),
+    }
+}
+
+fn check_not_exposing(granted: &Path, excluded: &Path) -> Result<(), PolicyError> {
+    if excluded.starts_with(granted) {
+        return Err(PolicyError::Exposes {
+            path: granted.to_path_buf(),
+            excluded: excluded.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn scratch_allowed(scratch: &Path, repo: &Path, home: &Path, worktree: &Path) -> bool {
+    let among_siblings = worktree.parent().is_some_and(|parent| {
+        parent.starts_with(scratch)
+            || (scratch.starts_with(parent) && !scratch.starts_with(worktree))
+    });
+    !(overlaps(scratch, repo) || overlaps(scratch, home) || among_siblings)
+}
+
+/// `path` with every symlink in the part of it that exists resolved.
+fn canonicalize_existing(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|prefix| {
+            let mut real = fs::canonicalize(prefix).ok()?;
+            real.extend(path.strip_prefix(prefix).ok()?.components());
+            Some(real)
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The paths a protected entry names, by the rule of the [module docs](self).
+pub(crate) fn resolve_protected_entry(
+    worktree_root: &Path,
+    raw: &str,
+) -> Result<Vec<PathBuf>, PathError> {
+    let contained = resolve_contained_path(worktree_root, raw)?;
+    let segments: Vec<&str> = contained
+        .relative
+        .iter()
+        .filter_map(OsStr::to_str)
+        .collect();
+    let Some(first_wild) = segments
+        .iter()
+        .position(|segment| segment.contains(['*', '?']))
+    else {
+        return Ok(vec![contained.absolute]);
+    };
+
+    let (prefix, pattern) = segments.split_at(first_wild);
+    let dir = if prefix.is_empty() {
+        ".".to_owned()
+    } else {
+        prefix.join("/")
+    };
+    let dir = resolve_contained_path(worktree_root, &dir)
+        .map_err(|err| PathError {
+            raw: raw.to_owned(),
+            reason: err.reason,
+        })?
+        .absolute;
+    if !prefix.is_empty() && pattern == ["**"] {
+        return Ok(vec![dir]);
+    }
+
+    let mut matches = Vec::new();
+    if dir.is_dir() {
+        walk_glob(&dir, pattern, raw, &mut Vec::new(), &mut matches)?;
+    }
+    Ok(matches)
+}
+
+/// Pushes onto `matches` every path below `dir` whose names, after those in `names`, match
+/// `pattern`. Symlinks are neither matched nor followed.
+fn walk_glob(
+    dir: &Path,
+    pattern: &[&str],
+    raw: &str,
+    names: &mut Vec<String>,
+    matches: &mut Vec<PathBuf>,
+) -> Result<(), PathError> {
+    let io_error = |err: io::Error| PathError {
+        raw: raw.to_owned(),
+        reason: PathRejection::Io { kind: err.kind() },
+    };
+    for entry in fs::read_dir(dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let kind = entry.file_type().map_err(io_error)?;
+        if kind.is_symlink() {
+            continue;
+        }
+        // A name that is not UTF-8 can still match a wildcard; the profile compiler refuses it.
+        names.push(entry.file_name().to_string_lossy().into_owned());
+        if wildcard_match(
+            pattern,
+            names,
+            |segment| segment == "**",
+            |segment, name| segment_matches(segment, name),
+        ) {
+            matches.push(entry.path());
+        }
+        if kind.is_dir() && (names.len() < pattern.len() || pattern.contains(&"**")) {
+            walk_glob(&entry.path(), pattern, raw, names, matches)?;
+        }
+        names.pop();
+    }
+    Ok(())
+}
+
+fn segment_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    wildcard_match(&pattern, &name, |c| c == '*', |c, n| c == '?' || c == *n)
+}
+
+/// Whether all of `text` matches `pattern`. A pattern item that `is_star` matches any run of
+/// text items, and any other item matches one text item by `matches_one`.
+fn wildcard_match<P: Copy, T>(
+    pattern: &[P],
+    text: &[T],
+    is_star: impl Fn(P) -> bool,
+    matches_one: impl Fn(P, &T) -> bool,
+) -> bool {
+    let (mut p, mut t) = (0, 0);
+    // Where to go back to when a match fails: just after the last star, one text item later.
+    let mut retry = None;
+    while t < text.len() {
+        if p < pattern.len() && is_star(pattern[p]) {
+            p += 1;
+            retry = Some((p, t));
+        } else if p < pattern.len() && matches_one(pattern[p], &text[t]) {
+            p += 1;
+            t += 1;
+        } else if let Some((after_star, from)) = retry {
+            p = after_star;
+            t = from + 1;
+            retry = Some((p, t));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&item| is_star(item))
 }

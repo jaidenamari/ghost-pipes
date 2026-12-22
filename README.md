@@ -112,6 +112,32 @@ kinds  = ["sequence", "flow"]
 render = ["mmdc", "--input"]
 ```
 
+## Running a caged program
+
+```sh
+gp cage --tier <0|1|2> [--phase <default|build>] --repo <REPO_ROOT> --worktree <WORKTREE_DIR> [--print-policy] -- <PROGRAM> [ARGS...]
+```
+
+`gp cage` runs the program in the current directory under a `sandbox-exec` profile compiled from the tier. Reads are not restricted. Writes are denied everywhere except:
+
+| `--tier` | Writable |
+|---|---|
+| `0` | nothing |
+| `1` | the worktree, and a fresh scratch directory passed as `TMPDIR` |
+| `2` | the worktree, the repo except `.git/hooks`, and the scratch directory |
+
+`/dev/null`, `/dev/tty` and the random devices stay writable at every tier.
+
+```sh
+gp cage --tier 1 --phase build --repo ~/src/app --worktree ~/src/worktrees/fix-login -- cargo test
+```
+
+- `--phase build` also denies `cartridge.toml` and the cartridge's `oracle.protected` paths, and sets them to `0444` (directories `0555`) while the program runs. The modes are put back when it ends. `SIGHUP`, `SIGINT`, `SIGQUIT` and `SIGTERM` sent to `gp` are passed on to the program, so `gp` still cleans up.
+- `--print-policy` prints the profile and exits without running anything.
+- The exit code is the program's own, or 128 + *n* when signal *n* ended it. It is 125 when the cage cannot be set up, which includes a platform without `/usr/bin/sandbox-exec`, and 2 for a usage error.
+
+A profile judges a path by its name. A protected path is therefore only as fixed as the directories above it: keep those out of reach of a rename, by protecting directories at the top of the worktree and keeping a Tier 2 worktree outside the repo. The rules are in [`crates/gp-core/src/policy.rs`](crates/gp-core/src/policy.rs) and [`crates/gp-core/src/seatbelt.rs`](crates/gp-core/src/seatbelt.rs).
+
 ## Who grades gp
 
 `gp` is built with its own discipline, so a `gp` receipt cannot be the measure of `gp`. Two things outside that loop are:

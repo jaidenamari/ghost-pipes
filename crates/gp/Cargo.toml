@@ -15,6 +15,10 @@ doc = false
 clap.workspace = true
 gp-core.workspace = true
 
+[target."cfg(unix)".dependencies]
+rustix.workspace = true
+signal-hook.workspace = true
+
 [dev-dependencies]
 assert_cmd.workspace = true
 proptest.workspace = true
