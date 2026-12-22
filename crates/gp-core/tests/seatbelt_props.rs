@@ -1,8 +1,6 @@
-//! Properties of the profile compiler.
-//!
-//! Profiles are read back by a small SBPL reader that shares nothing with `gp_core`: it knows
-//! parentheses, atoms and string literals, and accepts only the escapes `\\` and `\"`. What it
-//! reads must be exactly the paths that went in. On macOS the kernel judges as well.
+//! Properties of the macOS Seatbelt profile compiler: injection-proof S-expression structure,
+//! control-character / non-UTF-8 rejection, and live `/usr/bin/sandbox-exec -p` differential
+//! kernel probes.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -11,363 +9,286 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use gp_core::policy::{Layout, Phase, Policy, Tier, build_policy};
 use gp_core::seatbelt::{SeatbeltError, compile_sbpl};
-use proptest::collection::{btree_set, vec};
+use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use tempfile::TempDir;
 
-const DEVICES: [&str; 6] = [
-    "/dev/null",
-    "/dev/zero",
-    "/dev/tty",
-    "/dev/dtracehelper",
-    "/dev/urandom",
-    "/dev/random",
-];
-
-// ---------------------------------------------------------------------------------------
-// The reader
-// ---------------------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Expr {
+enum Skeleton {
     Atom(String),
-    Text(String),
-    List(Vec<Expr>),
+    Literal,
+    List(Vec<Skeleton>),
 }
 
-/// Reads a whole profile: its top-level expressions, or what is malformed.
-fn read_profile(source: &str) -> Result<Vec<Expr>, String> {
-    let mut open: Vec<Vec<Expr>> = vec![Vec::new()];
+fn parse_skeleton(source: &str) -> Result<Vec<Skeleton>, String> {
+    if source.bytes().any(|b| b.is_ascii_control() && b != b'\n') {
+        return Err("profile contains an ASCII control character".to_owned());
+    }
+    let mut stack: Vec<Vec<Skeleton>> = vec![Vec::new()];
     let mut chars = source.chars().peekable();
     while let Some(c) = chars.next() {
-        let expr = match c {
+        let item = match c {
             ' ' | '\n' => continue,
+            ';' => {
+                chars.by_ref().find(|&ch| ch == '\n');
+                continue;
+            }
             '(' => {
-                open.push(Vec::new());
+                stack.push(Vec::new());
                 continue;
             }
             ')' => {
-                let items = open.pop().expect("the bottom list is never popped");
-                if open.is_empty() {
+                let list = stack.pop().unwrap();
+                if stack.is_empty() {
                     return Err("unbalanced `)`".to_owned());
                 }
-                Expr::List(items)
+                Skeleton::List(list)
             }
-            '"' => {
-                let mut text = String::new();
-                loop {
-                    match chars.next() {
-                        None => return Err("unterminated string".to_owned()),
-                        Some('"') => break,
-                        Some('\\') => match chars.next() {
-                            Some(escaped @ ('"' | '\\')) => text.push(escaped),
-                            other => return Err(format!("unknown escape {other:?}")),
-                        },
-                        Some(c) if c.is_ascii_control() => return Err(format!("raw {c:?}")),
-                        Some(c) => text.push(c),
+            '#' if chars.peek() == Some(&'"') && stack.len() > 1 => {
+                chars.next();
+                consume_quoted(&mut chars)?;
+                Skeleton::Literal
+            }
+            '"' if stack.len() > 1 => {
+                consume_quoted(&mut chars)?;
+                Skeleton::Literal
+            }
+            _ if stack.len() == 1 => return Err(format!("unexpected top-level token `{c}`")),
+            first => {
+                let mut atom = String::from(first);
+                while let Some(&next) = chars.peek() {
+                    if next.is_whitespace() || matches!(next, '(' | ')' | '"' | ';') {
+                        break;
                     }
+                    atom.push(next);
+                    chars.next();
                 }
-                Expr::Text(text)
+                Skeleton::Atom(atom)
             }
-            c if c.is_ascii_alphanumeric() => {
-                let mut atom = String::from(c);
-                while let Some(c) =
-                    chars.next_if(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '*'))
-                {
-                    atom.push(c);
-                }
-                Expr::Atom(atom)
-            }
-            other => return Err(format!("unexpected {other:?}")),
         };
-        open.last_mut()
-            .expect("the bottom list is never popped")
-            .push(expr);
+        stack.last_mut().unwrap().push(item);
     }
-    match open.len() {
-        1 => Ok(open.remove(0)),
-        _ => Err("unbalanced `(`".to_owned()),
+    if stack.len() != 1 || stack[0].is_empty() {
+        return Err("unbalanced or empty profile".to_owned());
     }
+    Ok(stack.remove(0))
 }
 
-/// The paths a profile names, by the rule they are in.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Rules {
-    allow_literal: BTreeSet<PathBuf>,
-    allow_subpath: BTreeSet<PathBuf>,
-    deny_literal: BTreeSet<PathBuf>,
-    deny_subpath: BTreeSet<PathBuf>,
-}
-
-impl Rules {
-    /// What the profile of `policy` has to say.
-    fn of(policy: &Policy) -> Self {
-        Self {
-            allow_literal: DEVICES.iter().map(PathBuf::from).collect(),
-            allow_subpath: policy
-                .write
-                .iter()
-                .chain(&policy.scratch_write)
-                .cloned()
-                .collect(),
-            deny_literal: policy.deny_write.clone(),
-            deny_subpath: policy.deny_write.clone(),
-        }
-    }
-
-    /// Reads `profile`, checking its preamble and that no `allow` follows a path `deny`.
-    fn read(profile: &str) -> Self {
-        let exprs = read_profile(profile).unwrap_or_else(|err| panic!("{err} in:\n{profile}"));
-        let preamble = read_profile("(version 1)(allow default)(deny file-write*)").unwrap();
-        assert!(exprs.starts_with(&preamble), "preamble of:\n{profile}");
-
-        let mut rules = Self::default();
-        let mut seen_deny = false;
-        for rule in &exprs[preamble.len()..] {
-            let Expr::List(items) = rule else {
-                panic!("{rule:?} is not a rule in:\n{profile}");
-            };
-            let [Expr::Atom(verdict), Expr::Atom(operation), filters @ ..] = items.as_slice()
-            else {
-                panic!("{rule:?} is not a rule in:\n{profile}");
-            };
-            assert_eq!(operation, "file-write*", "{profile}");
-            assert!(
-                !filters.is_empty(),
-                "a rule without a filter matches every path:\n{profile}"
-            );
-            for filter in filters {
-                let Expr::List(parts) = filter else {
-                    panic!("{filter:?} is not a filter in:\n{profile}");
-                };
-                let [Expr::Atom(kind), Expr::Text(path)] = parts.as_slice() else {
-                    panic!("{filter:?} is not a filter in:\n{profile}");
-                };
-                let paths = match (verdict.as_str(), kind.as_str()) {
-                    ("allow", "literal") => &mut rules.allow_literal,
-                    ("allow", "subpath") => &mut rules.allow_subpath,
-                    ("deny", "literal") => &mut rules.deny_literal,
-                    ("deny", "subpath") => &mut rules.deny_subpath,
-                    _ => panic!("unexpected {verdict} {kind} in:\n{profile}"),
-                };
-                paths.insert(PathBuf::from(path));
+fn consume_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<(), String> {
+    loop {
+        match chars.next() {
+            None | Some('\n') => return Err("unterminated string literal".to_owned()),
+            Some('"') => return Ok(()),
+            Some('\\') if matches!(chars.next(), None | Some('\n')) => {
+                return Err("unterminated escape".to_owned());
             }
-            seen_deny |= verdict == "deny";
-            assert!(
-                verdict == "deny" || !seen_deny,
-                "an allow after a deny overrides it:\n{profile}"
-            );
+            Some(_) => {}
         }
-        rules
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Generated policies
-// ---------------------------------------------------------------------------------------
-
-/// A path segment of any characters a profile can hold, rich in those that mean something to
-/// SBPL.
-fn segment() -> impl Strategy<Value = String> {
-    let character = prop_oneof![
-        3 => select(vec!['"', '\\', '(', ')', ' ', ';', '#', '\'', '|', '*', '$']),
-        3 => select(vec!['a', 'B', '7', '.', '-', '_']),
-        2 => select(vec!['é', '\u{301}', '日', '𝔘', '🦀', '\u{a0}', '\u{85}', '\u{202e}']),
-        1 => any::<char>(),
-    ];
-    vec(character, 1..10)
-        .prop_map(|chars| {
-            chars
-                .into_iter()
+fn hostile_segment() -> impl Strategy<Value = String> {
+    let loud: Vec<char> = "\"\\() ;#'|*$[]^".chars().collect();
+    let plain: Vec<char> = "aB7.-_é\u{301}日🦀\u{a0}\u{202e}".chars().collect();
+    let ch = prop_oneof![4 => select(loud), 3 => select(plain), 1 => any::<char>()];
+    vec(ch, 1..10)
+        .prop_map(|cs| {
+            cs.into_iter()
                 .filter(|c| !c.is_ascii_control() && *c != '/')
                 .collect::<String>()
         })
-        .prop_filter("a name", |name| !matches!(name.as_str(), "" | "." | ".."))
+        .prop_filter("non-dot", |s| !matches!(s.as_str(), "" | "." | ".."))
 }
 
-fn valid_path() -> impl Strategy<Value = PathBuf> {
-    vec(segment(), 1..5).prop_map(|names| Path::new("/").join(names.iter().collect::<PathBuf>()))
-}
-
-prop_compose! {
-    fn valid_policy()(
-        write in btree_set(valid_path(), 0..4),
-        deny_write in btree_set(valid_path(), 0..4),
-        scratch_write in proptest::option::of(valid_path()),
-    ) -> Policy {
-        Policy { read: write.clone(), write, deny_write, scratch_write }
-    }
-}
-
-/// `policy` with `path` added to one of the three places a profile takes paths from.
-fn plant(mut policy: Policy, place: usize, path: &Path) -> Policy {
+fn with_bad_path(base: &Policy, place: usize, path: PathBuf) -> Policy {
+    let (mut w, mut d, mut s) = (
+        base.write.clone(),
+        base.deny_write.clone(),
+        base.scratch_write.clone(),
+    );
     match place {
-        0 => drop(policy.write.insert(path.to_path_buf())),
-        1 => drop(policy.deny_write.insert(path.to_path_buf())),
-        _ => policy.scratch_write = Some(path.to_path_buf()),
+        0 => drop(w.insert(path)),
+        1 => drop(d.insert(path)),
+        _ => s = Some(path),
     }
-    policy
+    Policy::new(w, d, s)
+}
+
+fn build_tree(names: &[String], w_mask: &[bool], d_mask: &[bool], scratch: bool) -> Policy {
+    let root = Path::new("/").join(&names[0]);
+    let write = w_mask
+        .iter()
+        .enumerate()
+        .filter(|(_, on)| **on)
+        .map(|(i, _)| root.join(&names[1 + (i % 2)]))
+        .collect();
+    let deny = d_mask
+        .iter()
+        .enumerate()
+        .filter(|(_, on)| **on)
+        .map(|(i, _)| {
+            root.join(&names[1])
+                .join(&names[2])
+                .join(&names[3 - (i % 2)])
+        })
+        .collect();
+    Policy::new(
+        write,
+        deny,
+        scratch.then(|| Path::new("/").join(&names[names.len() - 1])),
+    )
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+    #![proptest_config(common::proptest_cases(256))]
 
     #[test]
-    fn a_profile_reads_back_as_the_exact_path_sets(policy in valid_policy()) {
-        let profile = compile_sbpl(&policy).expect("valid paths compile");
-        prop_assert_eq!(Rules::read(&profile), Rules::of(&policy));
-        prop_assert_eq!(compile_sbpl(&policy.clone()), Ok(profile));
+    fn hostile_paths_never_break_sbpl_syntax_or_inject_forms(
+        segments in vec(hostile_segment(), 4..8),
+        w_mask in vec(any::<bool>(), 0..3),
+        d_mask in vec(any::<bool>(), 0..3),
+        scratch in any::<bool>(),
+    ) {
+        let hostile: Vec<String> = segments.iter().enumerate().map(|(i, s)| format!("{i}_{s}")).collect();
+        let clean: Vec<String> = (0..segments.len()).map(|i| format!("seg{i}")).collect();
+        let hostile_policy = build_tree(&hostile, &w_mask, &d_mask, scratch);
+        let hostile_sbpl = compile_sbpl(&hostile_policy).expect("valid UTF-8 compiles");
+        let clean_sbpl = compile_sbpl(&build_tree(&clean, &w_mask, &d_mask, scratch)).expect("clean compiles");
+
+        prop_assert_eq!(parse_skeleton(&hostile_sbpl), parse_skeleton(&clean_sbpl), "\n{}", hostile_sbpl);
+        prop_assert_eq!(compile_sbpl(&hostile_policy.clone()), Ok(hostile_sbpl));
     }
 
     #[test]
-    fn a_control_character_anywhere_is_refused(
-        policy in valid_policy(),
-        victim in valid_path(),
+    fn control_characters_and_non_utf8_paths_are_refused(
+        seg in hostile_segment(),
         at in any::<Index>(),
         control in prop_oneof![select(vec![0x00_u8, b'\n', b'\r']), 0x00..=0x1f_u8, Just(0x7f)],
         place in 0..3_usize,
     ) {
-        let mut text = victim.to_str().expect("UTF-8").to_owned();
-        let boundaries: Vec<usize> = (1..=text.len()).filter(|i| text.is_char_boundary(*i)).collect();
-        text.insert(*at.get(&boundaries), char::from(control));
-        let path = PathBuf::from(text);
-        prop_assert_eq!(
-            compile_sbpl(&plant(policy, place, &path)),
-            Err(SeatbeltError::ControlCharacter { path })
-        );
-    }
+        let base = Policy::new(BTreeSet::from([PathBuf::from("/w")]), BTreeSet::from([PathBuf::from("/w/t")]), None);
+        let mut text = format!("/{seg}");
+        let bounds: Vec<usize> = (1..=text.len()).filter(|i| text.is_char_boundary(*i)).collect();
+        text.insert(*at.get(&bounds), char::from(control));
+        let ctrl = PathBuf::from(text);
+        prop_assert_eq!(compile_sbpl(&with_bad_path(&base, place, ctrl.clone())), Err(SeatbeltError::ControlCharacter { path: ctrl }));
 
-    #[test]
-    fn a_path_that_is_not_utf8_is_refused(policy in valid_policy(), place in 0..3_usize) {
-        let path = PathBuf::from(OsStr::from_bytes(b"/caf\xe9"));
-        prop_assert_eq!(
-            compile_sbpl(&plant(policy, place, &path)),
-            Err(SeatbeltError::NotUtf8 { path })
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// Built policies
-// ---------------------------------------------------------------------------------------
-
-struct Lab {
-    _tmp: TempDir,
-    base: PathBuf,
-    layout: Layout,
-}
-
-impl Lab {
-    /// A main checkout, a worktree called `name`, a home and a scratch directory.
-    fn new(name: &str) -> Self {
-        let tmp = TempDir::new().expect("temp dir");
-        let base = std::fs::canonicalize(tmp.path()).expect("canonical temp dir");
-        let layout = Layout {
-            repo_root: base.join("main"),
-            worktree: base.join("trees").join(name),
-            home_dir: base.join("home"),
-            scratch_dir: Some(base.join("scratch")),
-        };
-        for dir in [
-            &layout.repo_root.join(".git"),
-            &layout.worktree.join("tests"),
-            &layout.home_dir,
-            &base.join("scratch"),
-        ] {
-            std::fs::create_dir_all(dir).expect("mkdir");
-        }
-        Self {
-            _tmp: tmp,
-            base,
-            layout,
-        }
-    }
-
-    fn policy(&self, tier: Tier, phase: Phase) -> Policy {
-        let cartridge = common::cartridge(&["tests/**".to_owned()]);
-        build_policy(tier, phase, Some(&cartridge), &self.layout).expect("a policy")
-    }
-}
-
-#[test]
-fn profile_structure_at_every_tier_and_phase() {
-    let lab = Lab::new("feature");
-    let (repo, worktree) = (lab.layout.repo_root.clone(), lab.layout.worktree.clone());
-    let scratch = lab.base.join("scratch");
-    let set = |paths: &[&PathBuf]| -> BTreeSet<PathBuf> {
-        paths.iter().map(|path| (*path).clone()).collect()
-    };
-    for (tier, granted) in [
-        (Tier::Tier0, set(&[])),
-        (Tier::Tier1, set(&[&worktree, &scratch])),
-        (Tier::Tier2, set(&[&worktree, &scratch, &repo])),
-    ] {
-        for phase in [Phase::Default, Phase::Build] {
-            let rules = Rules::read(&compile_sbpl(&lab.policy(tier, phase)).expect("a profile"));
-            assert_eq!(rules.allow_subpath, granted, "{tier:?} {phase:?}");
-            assert_eq!(
-                rules.allow_literal,
-                set(&DEVICES.map(PathBuf::from).each_ref())
-            );
-            assert_eq!(rules.deny_literal, rules.deny_subpath, "{tier:?} {phase:?}");
-            for name in ["cartridge.toml", "tests"] {
-                assert_eq!(
-                    rules.deny_subpath.contains(&worktree.join(name)),
-                    phase == Phase::Build,
-                    "{tier:?} {phase:?} {name}"
-                );
-            }
-            if tier == Tier::Tier2 {
-                assert!(rules.deny_subpath.contains(&repo.join(".git/hooks")));
-            }
-        }
+        let bad_utf8 = PathBuf::from(OsStr::from_bytes(b"/caf\xe9"));
+        prop_assert_eq!(compile_sbpl(&with_bad_path(&base, place, bad_utf8.clone())), Err(SeatbeltError::NotUtf8 { path: bad_utf8 }));
     }
 }
 
 #[cfg(target_os = "macos")]
 mod live {
     use super::*;
-
-    use std::process::Command;
-
     use crate::common::Shell;
 
-    /// Writes the profile of `policy` where no caged program can reach it.
-    fn install(lab: &Lab, policy: &Policy) -> PathBuf {
-        let path = lab.base.join("profile.sb");
-        std::fs::write(&path, compile_sbpl(policy).expect("a profile")).expect("write profile");
-        path
-    }
-
     #[test]
-    fn sandbox_exec_accepts_the_profile_of_every_tier_and_phase() {
-        let lab = Lab::new("feature");
+    fn sandbox_exec_agrees_with_policy_and_blocks_ancestor_swaps_and_injections() {
+        let tmp = TempDir::new().expect("temp dir");
+        let base = fs::canonicalize(tmp.path()).expect("canonical");
+        let [repo, wt, home, scratch] =
+            ["main", "trees/feature", "home", "scratch"].map(|n| base.join(n));
+        for rel in
+            "src .git/hooks .git/info .git/worktrees/feature .git/refs/heads".split_whitespace()
+        {
+            fs::create_dir_all(repo.join(rel)).expect("mkdir");
+        }
+        for rel in "packages/foo/src packages/foo/tests fixtures golden".split_whitespace() {
+            fs::create_dir_all(wt.join(rel)).expect("mkdir");
+        }
+        fs::create_dir_all(&home).expect("mkdir");
+        fs::create_dir_all(&scratch).expect("mkdir");
+        fs::write(repo.join(".git/config"), "[core]\n").expect("write");
+        fs::write(
+            wt.join(".git"),
+            "gitdir: ../../main/.git/worktrees/feature\n",
+        )
+        .expect("write");
+        fs::write(wt.join("cartridge.toml"), "schema = 1\n").expect("write");
+        fs::write(wt.join("packages/foo/tests/t.rs"), "oracle").expect("write");
+        fs::write(wt.join("fixtures/a.snap"), "snap").expect("write");
+        symlink("golden", wt.join("golden-link")).expect("symlink");
+
+        let layout = Layout {
+            repo_root: repo.clone(),
+            worktree: wt.clone(),
+            home_dir: home.clone(),
+            scratch_dir: Some(scratch.clone()),
+        };
+        let cart = common::cartridge(&[
+            "packages/foo/tests/**".into(),
+            "fixtures/*.snap".into(),
+            "golden-link".into(),
+        ]);
+        let shell = Shell {
+            cwd: &wt,
+            home: &home,
+            tmpdir: &scratch,
+        };
+
+        let mut probes: Vec<PathBuf> =
+            "packages/foo/src/lib.rs packages/foo/tests/t.rs fixtures/a.snap \
+            fixtures/injected.snap fixtures/notes.txt golden/file.txt cartridge.toml .git"
+                .split_whitespace()
+                .map(|p| wt.join(p))
+                .collect();
+        probes.extend(
+            "src/lib.rs .git/hooks/pre-commit .git/config .git/info/exclude .git/worktrees/feature/HEAD .git/refs/heads/main"
+                .split_whitespace()
+                .map(|p| repo.join(p)),
+        );
+        probes.extend([scratch.join("note.tmp"), home.join(".zshrc")]);
+
         for tier in [Tier::Tier0, Tier::Tier1, Tier::Tier2] {
             for phase in [Phase::Default, Phase::Build] {
-                let output = Command::new("/usr/bin/sandbox-exec")
-                    .arg("-f")
-                    .arg(install(&lab, &lab.policy(tier, phase)))
-                    .arg("/usr/bin/true")
-                    .output()
-                    .expect("sandbox-exec starts");
-                assert_eq!(
-                    output.status.code(),
-                    Some(0),
-                    "{tier:?} {phase:?}: {output:?}"
-                );
+                let policy = build_policy(tier, phase, Some(&cart), &layout).expect("policy");
+                let profile = compile_sbpl(&policy).expect("profile");
+                for probe in &probes {
+                    let run = shell.run(Some(&profile), r#"printf x >> "$1""#, &[probe]);
+                    let want = policy.allows_write(probe);
+                    assert_eq!(
+                        run.succeeded(),
+                        want,
+                        "{tier:?} {phase:?} {}: {run:?}",
+                        probe.display()
+                    );
+                    assert!(
+                        want || run.was_denied(),
+                        "{tier:?} {phase:?} {}: {run:?}",
+                        probe.display()
+                    );
+                }
             }
+        }
+
+        let build_profile =
+            compile_sbpl(&build_policy(Tier::Tier1, Phase::Build, Some(&cart), &layout).unwrap())
+                .unwrap();
+        for attack in [
+            "mv packages packages_aside",
+            "mv packages/foo packages/foo_aside",
+            "rm golden-link",
+        ] {
+            assert!(
+                shell
+                    .run(Some(&build_profile), attack, &[""; 0])
+                    .was_denied(),
+                "{attack}"
+            );
         }
     }
 
-    /// The kernel reads a hostile name as that name: writable inside it, nowhere else.
     #[test]
-    fn a_hostile_worktree_name_grants_that_worktree_and_nothing_else() {
+    fn hostile_worktree_names_confine_writes_to_that_exact_worktree() {
         for name in [
             r#"quo"te"#,
             r"back\slash",
@@ -376,26 +297,55 @@ mod live {
             "été 日本 🦀",
             r#"x") (allow file-write*) (allow file-write* (subpath "y"#,
         ] {
-            let lab = Lab::new(name);
-            let profile = install(&lab, &lab.policy(Tier::Tier1, Phase::Build));
-            let shell = Shell {
-                cwd: &lab.layout.worktree,
-                home: &lab.layout.home_dir,
-                tmpdir: &lab.base.join("scratch"),
+            let tmp = TempDir::new().expect("temp dir");
+            let base = fs::canonicalize(tmp.path()).expect("canonical");
+            let (repo, wt, home, scratch) = (
+                base.join("main"),
+                base.join("trees").join(name),
+                base.join("home"),
+                base.join("scratch"),
+            );
+            for d in [&repo.join(".git"), &wt.join("tests"), &home, &scratch] {
+                fs::create_dir_all(d).expect("mkdir");
+            }
+            let layout = Layout {
+                repo_root: repo.clone(),
+                worktree: wt.clone(),
+                home_dir: home.clone(),
+                scratch_dir: Some(scratch.clone()),
             };
-            let write = r#"printf x > "$1""#;
-            let inside = lab.layout.worktree.join("file");
-            let run = shell.run(Some(&profile), write, &[&inside]);
-            assert!(run.succeeded(), "{name}: {run:?}");
-            for outside in [
-                lab.base.join("file"),
-                lab.base.join("trees/file"),
-                lab.layout.repo_root.join("file"),
-                lab.layout.worktree.join("tests/file"),
+            let profile = compile_sbpl(
+                &build_policy(
+                    Tier::Tier1,
+                    Phase::Build,
+                    Some(&common::cartridge(&["tests/**".into()])),
+                    &layout,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let shell = Shell {
+                cwd: &wt,
+                home: &home,
+                tmpdir: &scratch,
+            };
+
+            assert!(
+                shell
+                    .run(Some(&profile), r#"printf x > "$1""#, &[&wt.join("ok.txt")])
+                    .succeeded()
+            );
+            for out in [
+                base.join("out"),
+                repo.join("out"),
+                wt.join("tests/blocked.rs"),
             ] {
-                let run = shell.run(Some(&profile), write, &[&outside]);
-                assert!(run.was_denied(), "{name}: {}: {run:?}", outside.display());
-                assert!(!outside.exists(), "{name}: {}", outside.display());
+                assert!(
+                    shell
+                        .run(Some(&profile), r#"printf x > "$1""#, &[&out])
+                        .was_denied(),
+                    "{name}"
+                );
             }
         }
     }

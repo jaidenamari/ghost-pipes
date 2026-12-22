@@ -1,15 +1,18 @@
-//! Helpers shared by the write-scope tests: content digests, and shell scripts run with or
-//! without a sandbox profile.
+//! Shared test helpers for `gp-core`: digests, Unix mode inspection, `proptest` case scaling,
+//! cartridge fixtures and inline `/usr/bin/sandbox-exec -p` shell execution.
 
-#![allow(dead_code)]
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gp_core::cartridge::{Cartridge, ExitOracle};
+use proptest::test_runner::Config as ProptestConfig;
 use sha2::{Digest as _, Sha256};
 
 pub(crate) type Digest = [u8; 32];
@@ -18,7 +21,6 @@ pub(crate) fn sha256(bytes: &[u8]) -> Digest {
     Sha256::digest(bytes).into()
 }
 
-/// The digest of the file at `path`, or `None` when nothing is there.
 pub(crate) fn file_digest(path: &Path) -> Option<Digest> {
     match fs::read(path) {
         Ok(bytes) => Some(sha256(&bytes)),
@@ -27,8 +29,6 @@ pub(crate) fn file_digest(path: &Path) -> Option<Digest> {
     }
 }
 
-/// Everything below `root`, except what is below a path of `skip`: a file by the digest of its
-/// bytes, a symlink by the digest of its target, a directory by the digest of nothing.
 pub(crate) fn tree_digests(root: &Path, skip: &[&Path]) -> BTreeMap<PathBuf, Digest> {
     let mut found = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
@@ -54,7 +54,33 @@ pub(crate) fn tree_digests(root: &Path, skip: &[&Path]) -> BTreeMap<PathBuf, Dig
     found
 }
 
-/// A valid cartridge with these protected entries.
+#[cfg(unix)]
+pub(crate) fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path)
+        .expect("lstat")
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+#[cfg(unix)]
+pub(crate) fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// Uses `cases` by default while honoring any explicit `PROPTEST_CASES` environment override.
+/// Disables failure-persistence file writes so sealed test directories stay untouched.
+pub(crate) fn proptest_cases(cases: u32) -> ProptestConfig {
+    let mut base = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        base.cases = cases;
+    }
+    base
+}
+
 pub(crate) fn cartridge(protected: &[String]) -> Cartridge {
     Cartridge {
         worktree_links: Vec::new(),
@@ -71,7 +97,6 @@ pub(crate) fn cartridge(protected: &[String]) -> Cartridge {
     }
 }
 
-/// What one shell script did.
 #[derive(Debug)]
 pub(crate) struct Outcome {
     pub(crate) code: Option<i32>,
@@ -84,7 +109,6 @@ impl Outcome {
         self.code == Some(0)
     }
 
-    /// Whether the script failed, and failed because of `EPERM` or `EACCES`.
     pub(crate) fn was_denied(&self) -> bool {
         self.code.is_some_and(|code| code != 0)
             && (self.stderr.contains("Operation not permitted")
@@ -92,9 +116,6 @@ impl Outcome {
     }
 }
 
-/// A place to run `/bin/sh` scripts in: a working directory and the directories a program
-/// learns from its environment. Nothing else of the caller's environment is passed on but
-/// `PATH`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Shell<'a> {
     pub(crate) cwd: &'a Path,
@@ -103,18 +124,17 @@ pub(crate) struct Shell<'a> {
 }
 
 impl Shell<'_> {
-    /// Runs `script` with `args` as `$1`, `$2`, …, under the sandbox profile file `profile`
-    /// if there is one.
+    /// Runs `script` with `args` as `$1`, `$2`, …, under inline SBPL `profile` when given.
     pub(crate) fn run(
         &self,
-        profile: Option<&Path>,
+        profile: Option<&str>,
         script: &str,
         args: &[impl AsRef<OsStr>],
     ) -> Outcome {
         let mut command = match profile {
             Some(profile) => {
                 let mut command = Command::new("/usr/bin/sandbox-exec");
-                command.arg("-f").arg(profile).arg("/bin/sh");
+                command.arg("-p").arg(profile).arg("/bin/sh");
                 command
             }
             None => Command::new("/bin/sh"),
@@ -127,6 +147,7 @@ impl Shell<'_> {
             .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
             .env("HOME", self.home)
             .env("TMPDIR", self.tmpdir)
+            .env("TMPPREFIX", self.tmpdir.join("zsh"))
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()

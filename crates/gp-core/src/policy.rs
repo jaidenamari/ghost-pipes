@@ -81,10 +81,8 @@ pub struct Layout {
 /// Every path made by [`build_policy`] is canonical: absolute, with every symlink in the part
 /// that exists resolved. Each one stands for itself and everything below it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Policy {
-    /// The directories the program works from: the worktree and the repo root. Reads are not
-    /// confined to them.
-    pub read: BTreeSet<PathBuf>,
     /// The directories the program may write.
     pub write: BTreeSet<PathBuf>,
     /// The paths it may not write, even below a writable directory.
@@ -176,15 +174,24 @@ pub fn build_policy(
         }
     }
 
-    Ok(Policy {
-        read: BTreeSet::from([worktree, repo_root]),
-        write,
-        deny_write,
-        scratch_write,
-    })
+    Ok(Policy::new(write, deny_write, scratch_write))
 }
 
 impl Policy {
+    /// Creates a policy from canonical writable roots, denied subtrees and an optional scratch directory.
+    #[must_use]
+    pub fn new(
+        write: BTreeSet<PathBuf>,
+        deny_write: BTreeSet<PathBuf>,
+        scratch_write: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            write,
+            deny_write,
+            scratch_write,
+        }
+    }
+
     /// Whether the program may write `canonical_path`.
     ///
     /// True when the path equals or descends from [`scratch_write`](Self::scratch_write) or an

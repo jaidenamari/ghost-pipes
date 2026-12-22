@@ -1,5 +1,5 @@
-//! Loading a cartridge from a repo: read, parse, and path containment for every field that
-//! names a path.
+//! Loading a cartridge from a repo: read, parse, and path containment across every field
+//! that names a path, including containment of `cartridge.toml` itself.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -16,10 +16,7 @@ use gp_core::cartridge::{
 use gp_core::paths::{PathError, PathRejection};
 use tempfile::TempDir;
 
-/// The path every field of [`document`] holds unless a test replaces it.
 const INSIDE: &str = "docs/inside";
-
-/// Every field that names a path, by the dotted path an error gives it.
 const PATH_FIELDS: [&str; 6] = [
     "worktree.links[1]",
     "tubes.design.context[0]",
@@ -29,141 +26,120 @@ const PATH_FIELDS: [&str; 6] = [
     "artifacts.dir",
 ];
 
-/// A cartridge that names a path in every field that can, with `raw` in `field`.
 fn document(field: &str, raw: &str) -> String {
-    let at = |name: &str| if name == field { raw } else { INSIDE };
+    let [f0, f1, f2, f3, f4, f5] = PATH_FIELDS.map(|name| if name == field { raw } else { INSIDE });
     format!(
-        r#"schema = 1
-[worktree]
-links = [".env.local", "{}"]
-[tubes.design]
-context = ["{}"]
-[tubes.surgical]
-context = ["docs", "{}"]
-[oracle]
-protected = ["tests/**", "{}"]
-[[oracle.exit]]
-name = "first"
-argv = ["../tools/check", "/usr/bin/true"]
-[[oracle.exit]]
-name = "second"
-argv = ["true"]
-artifacts = ["{}"]
-[artifacts]
-dir = "{}"
-"#,
-        at(PATH_FIELDS[0]),
-        at(PATH_FIELDS[1]),
-        at(PATH_FIELDS[2]),
-        at(PATH_FIELDS[3]),
-        at(PATH_FIELDS[4]),
-        at(PATH_FIELDS[5]),
+        "schema = 1\n[worktree]\nlinks = [\".env.local\", \"{f0}\"]\n[tubes.design]\ncontext = [\"{f1}\"]\n\
+         [tubes.surgical]\ncontext = [\"docs\", \"{f2}\"]\n[oracle]\nprotected = [\"tests/**\", \"{f3}\"]\n\
+         [[oracle.exit]]\nname = \"first\"\nargv = [\"../tools/check\", \"/usr/bin/true\"]\n\
+         [[oracle.exit]]\nname = \"second\"\nargv = [\"true\"]\nartifacts = [\"{f4}\"]\n\
+         [artifacts]\ndir = \"{f5}\"\n"
     )
 }
 
-/// A temp dir holding `root/`, the repo, and `outside/`, which is not in it.
-fn repo(cartridge: &str) -> (TempDir, PathBuf) {
+fn empty_repo() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().expect("temp dir");
     let root = tmp.path().join("root");
     fs::create_dir_all(root.join("docs/inside")).expect("mkdir docs");
     fs::create_dir(tmp.path().join("outside")).expect("mkdir outside");
     symlink("docs", root.join("alias")).expect("symlink alias");
     symlink("../outside", root.join("leak")).expect("symlink leak");
-    fs::write(root.join(FILE_NAME), cartridge).expect("write cartridge");
     (tmp, root)
 }
 
-fn refusal(root: &Path) -> (String, PathError) {
-    match load_from_repo(root) {
-        Err(LoadError::Containment { key, source }) => (key.to_string(), source),
-        other => panic!("expected a containment error, got {other:?}"),
-    }
+fn write_and_load(root: &Path, text: &str) -> Result<gp_core::cartridge::Cartridge, LoadError> {
+    fs::write(root.join(FILE_NAME), text).expect("write cartridge");
+    load_from_repo(root)
 }
 
 #[test]
-fn paths_inside_the_repo_load_and_stay_as_written() {
+fn contained_paths_load_and_escaping_paths_are_refused_in_every_field() {
+    let (_tmp, root) = empty_repo();
     for field in PATH_FIELDS {
-        for raw in [
-            "docs/inside",
-            "./docs//inside/",
-            "docs/../docs",
-            "alias/inside",
-            "not/there/yet",
-            "tests/**/*.snap",
-        ] {
+        for raw in
+            "docs/inside ./docs//inside/ docs/../docs alias/inside not/there/yet tests/**/*.snap"
+                .split_whitespace()
+        {
             let text = document(field, raw);
-            let (_tmp, root) = repo(&text);
-            let want = parse_str(&text).expect("a valid cartridge");
-            assert_eq!(load_from_repo(&root), Ok(want), "{field} = {raw:?}");
+            assert_eq!(
+                write_and_load(&root, &text),
+                Ok(parse_str(&text).unwrap()),
+                "{field} = {raw:?}"
+            );
         }
-    }
-}
-
-#[test]
-fn a_path_that_leaves_the_repo_is_refused_in_every_field() {
-    let leak = || PathRejection::SymlinkEscape {
-        link: PathBuf::from("leak"),
-    };
-    for field in PATH_FIELDS {
+        let leak = PathRejection::SymlinkEscape {
+            link: PathBuf::from("leak"),
+        };
         for (raw, reason) in [
             ("../outside", PathRejection::ParentEscape),
             ("docs/../../outside", PathRejection::ParentEscape),
             ("../**", PathRejection::ParentEscape),
             ("/etc/passwd", PathRejection::Absolute),
             ("", PathRejection::Empty),
-            ("leak", leak()),
-            ("leak/secret.txt", leak()),
-            ("leak/**", leak()),
+            ("leak", leak.clone()),
+            ("leak/secret.txt", leak.clone()),
+            ("leak/**", leak),
         ] {
-            let (_tmp, root) = repo(&document(field, raw));
-            let want = PathError {
-                raw: raw.to_owned(),
-                reason,
-            };
-            assert_eq!(refusal(&root), (field.to_owned(), want), "{field}");
+            match write_and_load(&root, &document(field, raw)) {
+                Err(LoadError::Containment { key, source }) => {
+                    assert_eq!(
+                        (key.to_string().as_str(), source),
+                        (
+                            field,
+                            PathError {
+                                raw: raw.into(),
+                                reason
+                            }
+                        )
+                    );
+                }
+                other => panic!("{field} {raw}: {other:?}"),
+            }
         }
     }
+
+    let err = write_and_load(&root, &document("artifacts.dir", "../outside")).unwrap_err();
+    let shown = err.to_string();
+    assert!(
+        ["artifacts.dir", "../outside", "climbs above"]
+            .iter()
+            .all(|p| shown.contains(p)),
+        "{shown}"
+    );
+    assert!(err.source().unwrap().is::<PathError>());
 }
 
 #[test]
-fn a_containment_error_names_the_key_the_path_and_the_reason() {
-    let (_tmp, root) = repo(&document("artifacts.dir", "../outside"));
-    let error = load_from_repo(&root).expect_err("the path leaves the repo");
-    let shown = error.to_string();
-    for part in ["artifacts.dir", "../outside", "climbs above the repo root"] {
-        assert!(shown.contains(part), "{part:?} is not in {shown:?}");
-    }
-    let source = error.source().expect("the refusal is the source");
-    assert!(source.is::<PathError>(), "{source:?}");
-}
-
-#[test]
-fn a_repo_without_a_readable_cartridge_is_a_read_error() {
-    let (_tmp, root) = repo("");
-    fs::remove_file(root.join(FILE_NAME)).expect("remove cartridge");
+fn missing_broken_or_symlinked_outside_cartridge_files_are_refused() {
+    let (_tmp, root) = empty_repo();
     let not_found = Err(LoadError::Read {
         kind: io::ErrorKind::NotFound,
     });
     assert_eq!(load_from_repo(&root), not_found);
     assert_eq!(load_from_repo(&root.join("no-such-repo")), not_found);
-}
 
-#[test]
-fn a_file_that_is_not_a_cartridge_is_the_parse_error() {
-    // The unknown key is reported, not the path that also leaves the repo.
-    let text = format!("{}bogus = 1\n", document("artifacts.dir", "../outside"));
-    let (_tmp, root) = repo(&text);
-    let want = parse_str(&text).expect_err("an unknown key");
-    assert_eq!(want.kind, ParseErrorKind::UnknownKey);
-    assert_eq!(load_from_repo(&root), Err(LoadError::Parse(want)));
+    // Unknown key parse error precedes path containment checks.
+    let bad_parse = format!("{}bogus = 1\n", document("artifacts.dir", "../outside"));
+    assert_eq!(
+        write_and_load(&root, &bad_parse),
+        Err(LoadError::Parse(parse_str(&bad_parse).unwrap_err()))
+    );
 
     fs::write(root.join(FILE_NAME), b"schema = 1\n# \xff\n").expect("write bytes");
     match load_from_repo(&root) {
-        Err(LoadError::Parse(error)) => {
-            assert_eq!(error.kind, ParseErrorKind::InvalidUtf8);
-            assert_eq!(error.key, KeyPath::default());
-            assert_eq!(error.line, 2);
-        }
-        other => panic!("expected a parse error, got {other:?}"),
+        Err(LoadError::Parse(e)) => assert_eq!(
+            (e.kind, e.key, e.line),
+            (ParseErrorKind::InvalidUtf8, KeyPath::default(), 2)
+        ),
+        other => panic!("{other:?}"),
     }
+
+    fs::remove_file(root.join(FILE_NAME)).expect("remove");
+    let outside_cart = root.with_file_name("outside").join(FILE_NAME);
+    fs::write(&outside_cart, document("artifacts.dir", INSIDE)).expect("write");
+    symlink(&outside_cart, root.join(FILE_NAME)).expect("symlink cartridge.toml outside repo");
+    assert!(
+        load_from_repo(&root).is_err(),
+        "cartridge.toml symlinking outside the repo must be refused"
+    );
 }
