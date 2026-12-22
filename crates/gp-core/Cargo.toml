@@ -1,6 +1,6 @@
 [package]
 name = "gp-core"
-description = "Ghost Pipes core: the cartridge schema and repo-relative path containment"
+description = "Ghost Pipes core: the cartridge schema, path containment and the write-scope cage"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ toml.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]
