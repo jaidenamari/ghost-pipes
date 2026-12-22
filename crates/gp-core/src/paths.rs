@@ -125,6 +125,15 @@ pub enum PathRejection {
 /// filesystem: they are returned even when `root` does not exist.
 pub fn resolve_contained_path(root: &Path, raw: &str) -> Result<ContainedPath, PathError> {
     let stack = normalize_lexical(raw).map_err(|reason| path_err(raw, reason))?;
+    let root_c = canonical_root(root, raw)?;
+    let absolute = resolve_components(&root_c, raw, &stack, drop)?;
+    Ok(ContainedPath {
+        relative: stack.iter().collect(),
+        absolute,
+    })
+}
+
+pub(crate) fn canonical_root(root: &Path, raw: &str) -> Result<PathBuf, PathError> {
     let root_c = fs::canonicalize(root)
         .map_err(|err| path_err(raw, PathRejection::RootUnavailable { kind: err.kind() }))?;
     let root_meta = fs::metadata(&root_c)
@@ -137,9 +146,17 @@ pub fn resolve_contained_path(root: &Path, raw: &str) -> Result<ContainedPath, P
             },
         ));
     }
+    Ok(root_c)
+}
 
-    let relative: PathBuf = stack.iter().collect();
-    let mut resolved = root_c.clone();
+/// Walk normalized components, reporting link names before replacing them with their targets.
+pub(crate) fn resolve_components(
+    root_c: &Path,
+    raw: &str,
+    stack: &[&str],
+    mut on_link: impl FnMut(PathBuf),
+) -> Result<PathBuf, PathError> {
+    let mut resolved = root_c.to_path_buf();
 
     for (idx, name) in stack.iter().enumerate() {
         let candidate = resolved.join(name);
@@ -151,50 +168,35 @@ pub fn resolve_contained_path(root: &Path, raw: &str) -> Result<ContainedPath, P
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                 ) =>
             {
-                let tail: PathBuf = stack[idx..].iter().collect();
-                return Ok(ContainedPath {
-                    relative,
-                    absolute: resolved.join(tail),
-                });
+                resolved.extend(&stack[idx..]);
+                break;
             }
             Err(err) => {
                 return Err(path_err(raw, PathRejection::Io { kind: err.kind() }));
             }
         };
 
-        if meta.file_type().is_symlink() {
-            let link: PathBuf = stack[..=idx].iter().collect();
-            let target = match fs::canonicalize(&candidate) {
-                Ok(target) => target,
-                Err(err) => {
-                    let reason = match err.kind() {
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
-                            PathRejection::DanglingSymlink { link }
-                        }
-                        _ if detect_symlink_loop(&candidate) => PathRejection::SymlinkLoop { link },
-                        kind => PathRejection::Io { kind },
-                    };
-                    return Err(path_err(raw, reason));
+        let link = || stack[..=idx].iter().collect();
+        resolved = fs::canonicalize(&candidate).map_err(|err| {
+            let reason = match err.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory if meta.is_symlink() => {
+                    PathRejection::DanglingSymlink { link: link() }
                 }
+                _ if meta.is_symlink() && detect_symlink_loop(&candidate) => {
+                    PathRejection::SymlinkLoop { link: link() }
+                }
+                kind => PathRejection::Io { kind },
             };
-            if !target.starts_with(&root_c) {
-                return Err(path_err(raw, PathRejection::SymlinkEscape { link }));
-            }
-            resolved = target;
-        } else {
-            resolved = fs::canonicalize(&candidate)
-                .map_err(|err| path_err(raw, PathRejection::Io { kind: err.kind() }))?;
-            if !resolved.starts_with(&root_c) {
-                let link: PathBuf = stack[..=idx].iter().collect();
-                return Err(path_err(raw, PathRejection::SymlinkEscape { link }));
-            }
+            path_err(raw, reason)
+        })?;
+        if !resolved.starts_with(root_c) {
+            return Err(path_err(raw, PathRejection::SymlinkEscape { link: link() }));
+        }
+        if meta.is_symlink() {
+            on_link(candidate);
         }
     }
-
-    Ok(ContainedPath {
-        relative,
-        absolute: resolved,
-    })
+    Ok(resolved)
 }
 
 fn path_err(raw: &str, reason: PathRejection) -> PathError {
@@ -204,7 +206,7 @@ fn path_err(raw: &str, reason: PathRejection) -> PathError {
     }
 }
 
-fn normalize_lexical(raw: &str) -> Result<Vec<&str>, PathRejection> {
+pub(crate) fn normalize_lexical(raw: &str) -> Result<Vec<&str>, PathRejection> {
     if raw.is_empty() {
         return Err(PathRejection::Empty);
     }
@@ -235,11 +237,11 @@ fn detect_symlink_loop(start: &Path) -> bool {
     let mut current_path = start.to_path_buf();
 
     loop {
-        let components: Vec<_> = current_path.components().collect();
+        let mut components = current_path.components();
         let mut expanded = None;
         let mut prefix = PathBuf::new();
 
-        for (idx, comp) in components.iter().enumerate() {
+        while let Some(comp) = components.next() {
             match comp {
                 Component::RootDir => prefix.push(comp),
                 Component::Prefix(p) => prefix.push(p.as_os_str()),
@@ -259,16 +261,10 @@ fn detect_symlink_loop(start: &Path) -> bool {
                         let Ok(target) = fs::read_link(&prefix) else {
                             return false;
                         };
-                        let mut next = if target.is_absolute() {
-                            target
-                        } else {
-                            prefix
-                                .parent()
-                                .map_or_else(PathBuf::new, Path::to_path_buf)
-                                .join(target)
-                        };
-                        for rest in &components[idx + 1..] {
-                            next.push(rest);
+                        prefix.pop();
+                        let mut next = prefix.join(target);
+                        if !components.as_path().as_os_str().is_empty() {
+                            next.push(components.as_path());
                         }
                         expanded = Some(next);
                         break;

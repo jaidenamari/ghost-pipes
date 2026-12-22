@@ -142,42 +142,44 @@ Neither is built. `M1.6` is renamed to the Tier 1 17-path containment conformanc
 
 ## 003 — A Cage Judges Names, Not Files (2026-12-22)
 
-**State of the repo:** `M1.4` to `M1.7` are built: the write-scope policy, the Seatbelt compiler, the Tier 1 containment suite, the phase-locked seal, and `gp cage` over them. 92 tests pass on macOS with `PROPTEST_CASES=2000` (39 new: 12 policy, 6 profile, 6 seal, 4 containment, 11 CLI; 11 of them properties). `cargo fmt` and `cargo clippy -D warnings` are clean. The test files are byte-identical to the commit that introduced them.
+Seatbelt evaluates a write against a resolved path. On macOS, a scratch directory reached through `/var/folders` needs a rule for `/private/var/folders`. The profile and the child's `TMPDIR` use the same canonical path.
 
-Everything below was measured here, on macOS, with the real `sandbox-exec`.
+### Why the directory matters
 
-### What the kernel does
+Consider `packages/foo/tests/**`. A deny rule for that subtree alone does not keep its name stable. Moving `packages/foo` moves the tests out from under the rule. Read-only modes alone do not help: the owner can change them under the new name.
 
-- **The last matching rule decides.** The profile is `(allow default)`, `(deny file-write*)`, allow the devices, allow the write subpaths, deny the protected subpaths, deny them again as literals. Moving the deny rules above the allow leaves every protected path writable, and two live tests fail.
-- **Seatbelt matches the resolved path.** A temporary directory is `/var/folders/…` by name and `/private/var/folders/…` in a rule, so a rule written with the first never matches. Every policy path is canonical, and the program's `TMPDIR` is the canonical scratch directory.
-- **Held without a rule of their own.** A hard link to a protected file, or to a file outside the write scope, is refused (`ln: Operation not permitted`). So are case variants on a case-insensitive volume (`TESTS/a.rs`, `.git/HOOKS`, `CARTRIDGE.TOML`).
-- `(subpath "")` is refused by `sandbox-exec` itself, exit 65.
+The profile denies `file-write-unlink` on the literal names `packages` and `packages/foo`. Seatbelt checks that operation on rename. Neither directory can be moved aside, but `packages/foo/src` and `packages/bar` remain writable. The same rule protects a nested worktree inside a writable checkout and the `.git` directory above protected Git metadata.
 
-### Found in review and closed
+### Rule order and coverage
 
-- **A signal ended `gp` before it cleaned up.** `SIGTERM`, `SIGINT` or `SIGHUP` sent to `gp` alone left `cartridge.toml` at `444`, `tests` at `555`, and the profile and scratch directory behind. `gp` now catches the four terminating signals before it seals and passes them on to the program. Afterwards: modes `644`/`755`, nothing left behind, exit code the program's own or `143`.
-- **Unsealing followed a planted symlink.** `chmod` follows symlinks. With a protected directory renamed away and a symlink left in its place, restoring the recorded modes took a file under `$HOME` from `600` to `644` and a directory from `700` to `755`. A recorded path that is no longer its own canonical path is now left alone and reported.
-- **A literal `*` in a file name.** The matcher took a `*` in the name as a literal before trying the wildcard, so `tests/*b` did not match a file named `*ab` and that file stayed unprotected. Wildcards are now tried first.
-- A name that is not UTF-8 was skipped by wildcard matching, so nothing protected it. It now matches, and the profile compiler refuses the path. Read from the code, not measured: APFS refuses to create such a name.
+The last matching rule decides. A blanket write denial precedes the device and tier grants. Protected subtrees, wildcard patterns and ancestor restrictions follow the grants. An empty filter list would match every path, so the compiler omits empty rules.
 
-The four files came to 1189 lines as built and are 1005 lines now, in five: `policy.rs` 363, `seatbelt.rs` 117, `seal.rs` 184, and the CLI's `lib.rs` 190 and `caged.rs` 151.
+Expansion alone cannot protect a file that does not exist. For `fixtures/*.snap`, the policy records existing matches and emits a path expression for future matches. A new snapshot is denied; `fixtures/notes.txt` remains writable. For a protected symlink, the policy covers the link name as well as its resolved target.
 
-### Mutants
+### Modes and process lifetime
 
-14 single-line mutants, each against `cargo test --workspace` at default case counts. 11 failed a test: deny ignored by `allows_write`, `.git/hooks` left out, `cartridge.toml` left out, deny rules before allow, `"` not escaped, control characters let through, files sealed `644`, symlinks followed while sealing, modes not restored (twice, in the library and in the CLI), and the wildcard order.
+The seal records the original mode, device and inode before changing permissions. The mask `mode & 0555` keeps a test script executable without making a private file world-readable. Restoration rejects a symlink, a redirected parent or a different inode and continues with the remaining entries.
 
-3 survived:
+The child can signal processes in its sandbox but not the supervising `gp`. The supervisor forwards `SIGHUP`, `SIGINT`, `SIGQUIT` and `SIGTERM` to the child's process group and waits for the program before cleanup. An external `SIGKILL` of the supervisor cannot run cleanup; the mode manifest is in memory.
 
-- Dropping the Tier 1 check that the worktree does not hold the repo. The `.git` check behind it refuses every layout the tests draw; only a `.git` symlinked out of the repo tells them apart.
-- Dropping the symlink check in unseal, and dropping the signal forwarding. Both fixes above have no test. They were checked by script only.
+## 004 — A Linked Worktree Supplies the Defaults (2026-12-22)
 
-### Still open
+```sh
+gp cage --tier 1 --phase build --protect "tests/**" -- cargo test
+```
 
-- **Renaming a directory above a protected path gets around both walls.** With `deep/tests/**` protected at Tier 1: `mv deep d2`, `chmod u+w`, append, `mv d2 deep` exits 0 and the file is changed. The rules name `deep/tests`; under `d2` nothing matches, and the mode is the program's to change. The same move works on a Tier 2 worktree inside the repo (its `cartridge.toml` edited) and on `.git` itself (`mv .git .g`, write `.g/hooks/pre-commit`, move back). A protected directory at the top of a Tier 1 worktree is safe, since the directory above the worktree is not writable: there `mv` and `chmod` are refused.
-- **A protected entry that is a symlink.** The rule is written for where the link points. The link itself can be removed and a writable directory made in its place. The same holds for a symlinked `.git/hooks`.
-- Closing these takes rules the tests do not allow today: a deny of unlink and rename, as a literal, on every directory from a protected path up to the first one that is not writable, and on a symlinked entry itself. `seatbelt_props` requires every rule to be `file-write*` and the deny set to be exactly `deny_write`.
-- At Tier 2 `.git/config` is writable, so `core.hooksPath` can point hooks at any writable directory.
-- In the default phase `cartridge.toml` is writable. A program run before the build phase can empty `oracle.protected`.
-- The seal is recorded in memory only. `SIGKILL` on `gp` leaves the modes sealed, with nothing on disk to restore them from.
-- Between the symlink check and the `chmod` in unseal there is a window. Nothing else runs in the worktree by then unless the program left a process behind.
-- Blocks that set their own `cases` (48 to 512) are not raised by `PROPTEST_CASES`.
+Git already records both roots. The nearest enclosing `.git` identifies the worktree. In a linked worktree the `gitdir` pointer leads to its administrative directory, whose `commondir` identifies the shared Git directory. The program starts at the worktree root. Tier 1 refuses to grant the main checkout as its own worktree.
+
+No cartridge is required. The worktree's `cartridge.toml` takes precedence over the main checkout's, and repeatable `--protect` arguments extend its protected paths. A malformed cartridge is an error, not an absent file. The worktree's `.git` stays read-only independently of the build phase. Tier 2 also denies the main checkout's `.git/{config,hooks,info,worktrees}`.
+
+### Measuring the reduction
+
+`wc -l crates/*/src/*.rs crates/*/tests/*.rs` counts direct Rust files, excluding nested test helpers. The baseline is `3d2e13f`. The test reduction belongs to `e9beabe`, which checks kernel outcomes rather than prescribing the exact profile syntax.
+
+| Tree | Source | Tests | Total |
+|---|---:|---:|---:|
+| `3d2e13f` | 2,605 | 4,848 | 7,453 |
+| `e9beabe` | 2,612 | 3,342 | 5,954 |
+| Containment and Git defaults | 3,036 | 3,342 | 6,378 |
+
+The combined change removes 1,075 lines: 1,506 fewer test lines offset by 431 more source lines. The live checks pair denied operations with permitted writes so a profile that simply denies everything cannot pass.

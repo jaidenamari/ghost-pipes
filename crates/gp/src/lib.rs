@@ -3,7 +3,9 @@
 //! [`Cli`] declares every argument `gp` accepts. Anything it does not declare is refused:
 //! see [`run`] for the exit codes and output streams.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -41,15 +43,18 @@ pub struct CageArgs {
     /// What the program may write: 0 nothing, 1 the worktree, 2 the worktree and the repo.
     #[arg(long, value_name = "0|1|2", value_parser = parse_tier)]
     pub tier: Tier,
-    /// `build` also makes cartridge.toml and the cartridge's protected paths read-only.
+    /// `build` also makes cartridge.toml and protected paths read-only.
     #[arg(long, value_name = "default|build", default_value = "default", value_parser = parse_phase)]
     pub phase: Phase,
-    /// The main checkout.
+    /// The main checkout. Defaults to the git repository owning the worktree.
     #[arg(long, value_name = "REPO_ROOT")]
-    pub repo: PathBuf,
-    /// The worktree the program works in.
+    pub repo: Option<PathBuf>,
+    /// The worktree the program works in. Defaults to the enclosing git worktree or `.`.
     #[arg(long, value_name = "WORKTREE_DIR")]
-    pub worktree: PathBuf,
+    pub worktree: Option<PathBuf>,
+    /// Additional worktree-relative path or glob to seal in `build` phase (repeatable).
+    #[arg(long, value_name = "PATH_OR_GLOB")]
+    pub protect: Vec<String>,
     /// Print the sandbox profile and exit, without running the program.
     #[arg(long)]
     pub print_policy: bool,
@@ -107,18 +112,20 @@ where
     }
 }
 
-/// Runs `args.program` in the current directory, under the policy of its tier and phase.
+/// Runs `args.program` inside the resolved worktree, under the policy of its tier and phase.
 ///
-/// - The cartridge is the worktree's `cartridge.toml`, else the repo's, else none. The home
-///   directory is `$HOME`.
+/// - When `--worktree` is omitted, it defaults to the enclosing git worktree toplevel or `.`.
+/// - When `--repo` is omitted, it is derived from `<worktree>/.git` (falling back to the worktree).
+/// - The cartridge is the worktree's `cartridge.toml`, else the repo's, else none. Any
+///   `--protect` entries are unioned with `[oracle].protected`. The home directory is `$HOME`.
 /// - `--print-policy` prints the compiled profile, without a scratch directory, and exits 0.
 ///   Nothing is sealed, created or run.
-/// - On Tier 1 and 2 the program's `TMPDIR` is a fresh scratch directory.
+/// - On Tier 1 and 2 the program's `TMPDIR` is a fresh scratch directory and `TMPPREFIX` points
+///   inside it. Inherited IPC and dynamic loader variables are scrubbed.
 /// - In the build phase the protected paths are sealed while the program runs.
 /// - `SIGHUP`, `SIGINT`, `SIGQUIT` and `SIGTERM` do not end `gp`: they are passed on to the
-///   program, and `gp` goes on waiting for it.
-/// - However the program ends, sealed modes are restored and the profile and the scratch
-///   directory are removed.
+///   child's process group, and `gp` waits for it to exit so cleanup always runs.
+/// - However the program ends, sealed modes are restored and the scratch directory is removed.
 /// - The exit code is the program's own, or 128 + *n* when signal *n* ended it. When the cage
 ///   cannot be set up, or the platform has no `/usr/bin/sandbox-exec`, the program is not run,
 ///   the reason goes to stderr, and the exit code is 125.
@@ -141,50 +148,107 @@ fn cage_inner(args: &CageArgs) -> Result<ExitCode, String> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .ok_or("HOME is not set")?;
-    let cartridge = load_cartridge(&args.worktree, &args.repo)?;
+    let worktree = match &args.worktree {
+        Some(path) => path.clone(),
+        None => discover_worktree()?,
+    };
+    let layout = Layout {
+        repo_root: args
+            .repo
+            .clone()
+            .unwrap_or_else(|| discover_repo(&worktree)),
+        worktree,
+        home_dir,
+        scratch_dir: None,
+    };
+    let cartridge = load_cartridge(&layout, &args.protect)?;
 
     if args.print_policy {
-        let (_, profile) = profile_of(args, cartridge.as_ref(), home_dir, None)?;
+        let (_, profile) = profile_of(args, &layout, cartridge.as_ref())?;
         write!(io::stdout(), "{profile}")
             .map_err(|err| format!("failed to write profile: {err}"))?;
         return Ok(ExitCode::SUCCESS);
     }
     #[cfg(unix)]
     if Path::new(SANDBOX_EXEC).is_file() {
-        return caged::run(args, cartridge.as_ref(), home_dir);
+        return caged::run(args, layout, cartridge.as_ref());
     }
     Err(format!("{SANDBOX_EXEC} is not available on this platform"))
 }
 
-/// The cartridge of the worktree, else that of the repo, else none.
-fn load_cartridge(worktree: &Path, repo: &Path) -> Result<Option<Cartridge>, String> {
-    for dir in [worktree, repo] {
+fn discover_worktree() -> Result<PathBuf, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("cannot determine current directory: {err}"))?;
+    for dir in cwd.ancestors() {
+        if dir.join(".git").exists() {
+            return Ok(dir.to_path_buf());
+        }
+    }
+    Ok(cwd)
+}
+
+fn discover_repo(worktree: &Path) -> PathBuf {
+    linked_checkout(worktree).unwrap_or_else(|| worktree.to_path_buf())
+}
+
+/// Git resolves `gitdir` relative to the worktree and `commondir` relative to `gitdir`.
+fn linked_checkout(worktree: &Path) -> Option<PathBuf> {
+    let marker = worktree.join(".git");
+    if !fs::symlink_metadata(&marker).ok()?.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(marker).ok()?;
+    let gitdir = worktree.join(
+        text.strip_prefix("gitdir: ")?
+            .trim_end_matches(['\r', '\n']),
+    );
+    let common = match fs::read_to_string(gitdir.join("commondir")) {
+        Ok(path) => gitdir.join(path.trim_end_matches(['\r', '\n'])),
+        Err(_) => gitdir,
+    };
+    let common = fs::canonicalize(common).ok()?;
+    let dot_git = common.ancestors().find(|p| p.ends_with(".git"))?;
+    dot_git.parent().map(Path::to_path_buf)
+}
+
+/// Prefer the worktree's cartridge; CLI protections are additive.
+fn load_cartridge(layout: &Layout, extra: &[String]) -> Result<Option<Cartridge>, String> {
+    let mut loaded = None;
+    for dir in [&layout.worktree, &layout.repo_root] {
         match load_from_repo(dir) {
-            Ok(cartridge) => return Ok(Some(cartridge)),
+            Ok(cartridge) => {
+                loaded = Some(cartridge);
+                break;
+            }
             Err(LoadError::Read {
                 kind: io::ErrorKind::NotFound,
             }) => {}
             Err(err) => return Err(err.to_string()),
         }
     }
-    Ok(None)
+    if !extra.is_empty() {
+        let cartridge = loaded.get_or_insert_with(|| Cartridge {
+            worktree_links: Vec::new(),
+            dev_surface: None,
+            tubes: BTreeMap::new(),
+            inspectors: Vec::new(),
+            protected_paths: Vec::new(),
+            exit_oracle: Vec::new(),
+            artifacts: None,
+        });
+        cartridge.protected_paths.extend_from_slice(extra);
+    }
+    Ok(loaded)
 }
 
 /// The policy `args` ask for, and the profile it compiles to.
 fn profile_of(
     args: &CageArgs,
+    layout: &Layout,
     cartridge: Option<&Cartridge>,
-    home_dir: PathBuf,
-    scratch_dir: Option<PathBuf>,
 ) -> Result<(Policy, String), String> {
-    let layout = Layout {
-        repo_root: args.repo.clone(),
-        worktree: args.worktree.clone(),
-        home_dir,
-        scratch_dir,
-    };
     let policy =
-        build_policy(args.tier, args.phase, cartridge, &layout).map_err(|err| err.to_string())?;
+        build_policy(args.tier, args.phase, cartridge, layout).map_err(|err| err.to_string())?;
     let profile = compile_sbpl(&policy).map_err(|err| err.to_string())?;
     Ok((policy, profile))
 }

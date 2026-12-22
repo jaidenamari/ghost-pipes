@@ -1,32 +1,34 @@
 //! Protected paths made read-only by their mode bits, and restored.
 //!
-//! [`seal_paths`] sets every protected file to `0o444` and every protected directory to
-//! `0o555`, and remembers what they were; [`unseal_paths`] puts it back. File contents are
-//! never touched.
+//! [`seal_paths`] clears write bits while preserving read and execute bits (`mode & 0o555`)
+//! and records each path's original mode and `(dev, ino)` identity; [`unseal_paths`] puts the
+//! original modes back only after verifying that each path is not a symlink and still names
+//! the same inode. File contents are never touched.
 //!
 //! What is sealed is `cartridge.toml` and every protected entry that exists, directories with
-//! everything below them. Entries are read as in [`crate::policy`]. A symlink met below a
-//! protected directory is skipped, and nothing is sealed through it.
+//! everything below them. Entries are read as in [`crate::policy`]. Internal symlinks inside
+//! a protected directory are followed when their target stays inside the worktree; symlinks
+//! pointing outside the worktree are skipped.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::cartridge::FILE_NAME;
-use crate::paths::{PathError, resolve_contained_path};
-use crate::policy::resolve_protected_entry;
+use crate::paths::{PathError, canonical_root};
+use crate::policy::{is_case_insensitive, resolve_protected_entry};
 
-const SEALED_FILE_MODE: u32 = 0o444;
-const SEALED_DIR_MODE: u32 = 0o555;
+const SEALED_MODE_MASK: u32 = 0o555;
 
 /// What [`seal_paths`] changed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SealManifest {
     /// The canonical path of everything sealed, with its mode bits (`0o7777`) from before.
     pub modes: BTreeMap<PathBuf, u32>,
+    identities: BTreeMap<PathBuf, (u64, u64)>,
 }
 
 /// Why paths could not be sealed or unsealed.
@@ -43,8 +45,8 @@ pub enum SealError {
         /// What the filesystem said.
         kind: io::ErrorKind,
     },
-    /// A sealed path is now reached through a symlink. Its mode was left alone.
-    #[error("`{}` now leads through a symlink", .path.display())]
+    /// A sealed path was replaced by a symlink or a different inode. Its mode was left alone.
+    #[error("`{}` was replaced since it was sealed", .path.display())]
     Replaced {
         /// The path as it was sealed.
         path: PathBuf,
@@ -63,41 +65,34 @@ pub fn seal_paths(
     worktree_root: &Path,
     protected_rel_paths: &[String],
 ) -> Result<SealManifest, SealError> {
-    let mut roots = vec![resolve_contained_path(worktree_root, FILE_NAME)?.absolute];
-    for entry in protected_rel_paths {
-        roots.extend(resolve_protected_entry(worktree_root, entry)?);
-    }
-    // Every mode is read before any is changed, so an entry met twice keeps its first mode.
-    let mut targets = BTreeMap::new();
-    for root in roots {
-        collect(root, &mut targets)?;
+    let root = canonical_root(worktree_root, FILE_NAME)?;
+    let case_insensitive = is_case_insensitive(&root);
+    let mut manifest = SealManifest::default();
+    let entries = protected_rel_paths.iter().map(String::as_str);
+    for entry in std::iter::once(FILE_NAME).chain(entries) {
+        let resolved = resolve_protected_entry(&root, entry, case_insensitive, drop)?;
+        for path in resolved.paths {
+            collect(&root, path, &mut manifest)?;
+        }
     }
 
-    for (done, (path, &(_, is_dir))) in targets.iter().enumerate() {
-        let sealed = if is_dir {
-            SEALED_DIR_MODE
-        } else {
-            SEALED_FILE_MODE
-        };
-        if let Err(err) = set_mode(path, sealed) {
-            for (path, &(mode, _)) in targets.iter().take(done) {
-                let _ = set_mode(path, mode);
+    // Capture every original mode before sealing children ahead of parents.
+    for (done, (path, &mode)) in manifest.modes.iter().rev().enumerate() {
+        if let Err(err) = set_mode(path, mode & SEALED_MODE_MASK) {
+            for (undo_path, &original) in manifest.modes.iter().rev().take(done).rev() {
+                let _ = set_mode(undo_path, original);
             }
             return Err(err);
         }
     }
-
-    let modes = targets
-        .into_iter()
-        .map(|(path, (mode, _))| (path, mode))
-        .collect();
-    Ok(SealManifest { modes })
+    Ok(manifest)
 }
 
 /// Restores every mode in `manifest`.
 ///
-/// A path that has since been replaced by a symlink, or that lies below one, is left alone:
-/// the mode belongs to what was sealed, not to whatever the path leads to now.
+/// A path that has since been replaced by a symlink, lies below a symlink, or names a
+/// different `(dev, ino)` inode is left alone: the mode belongs to what was sealed, not to
+/// the replacement.
 ///
 /// # Errors
 ///
@@ -105,17 +100,17 @@ pub fn seal_paths(
 pub fn unseal_paths(manifest: &SealManifest) -> Result<(), SealError> {
     let mut result = Ok(());
     for (path, &mode) in &manifest.modes {
-        let restored = restore(path, mode);
-        if result.is_ok() {
-            result = restored;
-        }
+        result = result.and(restore(path, mode, manifest.identities.get(path).copied()));
     }
     result
 }
 
-fn restore(path: &Path, mode: u32) -> Result<(), SealError> {
-    let canonical = fs::canonicalize(path).map_err(|err| io_error(path, &err))?;
-    if canonical != path {
+fn restore(path: &Path, mode: u32, expected_id: Option<(u64, u64)>) -> Result<(), SealError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| io_error(path, &err))?;
+    if meta.is_symlink()
+        || Some(file_identity(&meta)) != expected_id
+        || fs::canonicalize(path).map_err(|err| io_error(path, &err))? != path
+    {
         return Err(SealError::Replaced {
             path: path.to_path_buf(),
         });
@@ -123,11 +118,15 @@ fn restore(path: &Path, mode: u32) -> Result<(), SealError> {
     set_mode(path, mode)
 }
 
-/// Records the mode of `root` and of everything below it, and whether each is a directory.
-/// Symlinks, and paths that are not there, are left out.
-fn collect(root: PathBuf, targets: &mut BTreeMap<PathBuf, (u32, bool)>) -> Result<(), SealError> {
+/// Records the mode and inode identity of `root` and everything below it.
+/// Internal symlinks staying inside `worktree_c` are followed; external symlinks and missing
+/// paths are skipped.
+fn collect(worktree_c: &Path, root: PathBuf, manifest: &mut SealManifest) -> Result<(), SealError> {
     let mut stack = vec![root];
     while let Some(path) = stack.pop() {
+        if manifest.modes.contains_key(&path) {
+            continue;
+        }
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(err)
@@ -140,7 +139,13 @@ fn collect(root: PathBuf, targets: &mut BTreeMap<PathBuf, (u32, bool)>) -> Resul
             }
             Err(err) => return Err(io_error(&path, &err)),
         };
-        if meta.is_symlink() || targets.contains_key(&path) {
+        if meta.is_symlink() {
+            if let Some(target) = fs::canonicalize(&path)
+                .ok()
+                .filter(|p| p.starts_with(worktree_c))
+            {
+                stack.push(target);
+            }
             continue;
         }
         if meta.is_dir() {
@@ -148,7 +153,10 @@ fn collect(root: PathBuf, targets: &mut BTreeMap<PathBuf, (u32, bool)>) -> Resul
                 stack.push(entry.map_err(|err| io_error(&path, &err))?.path());
             }
         }
-        targets.insert(path, (mode_bits(&meta), meta.is_dir()));
+        manifest
+            .identities
+            .insert(path.clone(), file_identity(&meta));
+        manifest.modes.insert(path, mode_bits(&meta));
     }
     Ok(())
 }
@@ -171,8 +179,40 @@ fn mode_bits(_meta: &fs::Metadata) -> u32 {
 }
 
 #[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> Result<(), SealError> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|err| io_error(path, &err))
+    use rustix::fs::{AtFlags, CWD, Mode, RawMode, chmodat};
+    use rustix::io::Errno;
+
+    let raw = RawMode::try_from(mode & 0o7777).map_err(|_| SealError::Io {
+        path: path.to_path_buf(),
+        kind: io::ErrorKind::InvalidInput,
+    })?;
+    let rustix_mode = Mode::from_raw_mode(raw);
+    match chmodat(CWD, path, rustix_mode, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(()) => Ok(()),
+        Err(Errno::OPNOTSUPP | Errno::NOSYS) => {
+            // Some Unix kernels lack AT_SYMLINK_NOFOLLOW on fchmodat; re-verify non-symlink.
+            let meta = fs::symlink_metadata(path).map_err(|err| io_error(path, &err))?;
+            if meta.file_type().is_symlink() {
+                return Err(SealError::Replaced {
+                    path: path.to_path_buf(),
+                });
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                .map_err(|err| io_error(path, &err))
+        }
+        Err(errno) => Err(io_error(path, &io::Error::from(errno))),
+    }
 }
 
 #[cfg(not(unix))]

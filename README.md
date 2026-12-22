@@ -10,7 +10,7 @@ Full size: [`docs/sheets/ghost-pipes.png`](docs/sheets/ghost-pipes.png) · one-f
 
 ## The four ideas
 
-1. **Standalone spine + repo cartridge.** `gp` is one project-agnostic Rust binary. A repo plugs in with one thin `cartridge.toml`. No terminal multiplexer or GUI is baked in: `gp` behaves identically under a human in a terminal (`claude`, `omp`, `codex`, `agy`) or a persistent orchestrator over any PTY supervisor (`herdr-core`, `tmux`, CI), and reports through native `OSC 7501` status.
+1. **Standalone spine + optional repo cartridge.** `gp` is one project-agnostic Rust binary. `gp cage` works in a linked Git worktree without configuration. A repo can commit shared settings in `cartridge.toml`. No terminal multiplexer or GUI is required.
 2. **OS boundary envelopes, not command micromanagement.** Command-flag allowlists fail: an agent denied one tool rebuilds it from 10,000 `curl` calls, and embedded coreutils never consult a `PATH` shim. `gp` instead compiles a kernel envelope (`sandbox-exec` Seatbelt on macOS, Landlock + `bwrap` on Linux): full compiler, browser/WebGL and batch-CLI freedom inside, hard walls outside.
 3. **Split-role exit oracles.** Three disjoint contexts: one writes the oracle, one builds against it while it is sealed read-only, and a blind critic from another model family validates. No context grades its own work.
 4. **Receipts, not claims.** `gp` runs the exit oracle itself and records a receipt bound to the git tree SHA. `skipped` and `unavailable` are not `passed`. The PR exit stays locked until the receipts match `HEAD`.
@@ -31,7 +31,7 @@ Full size: [`docs/sheets/ghost-pipes.png`](docs/sheets/ghost-pipes.png) · one-f
 | 1 Sibling Worktree + Ephemeral Dev-Surface | `worktrees/<branch>` only | main checkout, sibling repos, `.git/hooks`, dotfiles | parallel API, bugfix and UI loops; the cartridge `dev_surface` makes live browser and API validators hit the worktree, not the main checkout |
 | 2 Isolated Stack / Ephemeral VM | its own stack | everything shared | migrations, parallel E2E and fuzzing on a cloned template DB with isolated containers and ports |
 
-**Phase-locked oracle seal.** During the Build step, test suites, property generators and `cartridge.toml` are `0444` and Seatbelt deny-write. A builder cannot weaken a test to pass.
+**Build protection.** Seatbelt denies writes to `cartridge.toml` and protected worktree paths. The mode seal also removes write access without taking execute permission away from test scripts.
 
 ## Design pipe + five tubes
 
@@ -65,7 +65,7 @@ An oracle receipt records `argv`, the git tree SHA, the exit code, the status (`
 3. Post-PR review zeroing
 4. Safe worktree & dev-surface reap, then durable findings graduate into repo memory
 
-## A cartridge
+## Optional `cartridge.toml`
 
 `cartridge.toml` is parsed strictly. An unknown key, a wrong type, a missing required key or a value that breaks a rule is an error that names the key's dotted path and its line. The full schema is documented in [`crates/gp-core/src/cartridge.rs`](crates/gp-core/src/cartridge.rs).
 
@@ -114,29 +114,38 @@ render = ["mmdc", "--input"]
 
 ## Running a caged program
 
+From a linked Git worktree on macOS, no configuration file is required:
+
 ```sh
-gp cage --tier <0|1|2> [--phase <default|build>] --repo <REPO_ROOT> --worktree <WORKTREE_DIR> [--print-policy] -- <PROGRAM> [ARGS...]
+gp cage --tier 1 --phase build --protect "tests/**" -- <cmd>
 ```
 
-`gp cage` runs the program in the current directory under a `sandbox-exec` profile compiled from the tier. Reads are not restricted. Writes are denied everywhere except:
+Replace `<cmd>` with a program and its arguments, for example `cargo test`. Quote globs so the shell passes them to `gp` unchanged. Repeat `--protect` for additional worktree-relative paths or patterns.
+
+`gp` finds the enclosing worktree and follows its Git metadata to the main checkout. It runs the program at the worktree root, even when invoked from a subdirectory. Use `--worktree` and `--repo` to override those paths. Tier 1 requires a worktree distinct from the main checkout.
+
+If present, the worktree's `cartridge.toml` takes precedence over the main checkout's. In the build phase, `--protect` adds to `[oracle].protected` rather than replacing it. With `protected = ["tests/**"]` in the cartridge, the equivalent command is:
+
+```sh
+gp cage --tier 1 --phase build -- cargo test
+```
+
+The `sandbox-exec` profile leaves reads unrestricted. Outside the device exceptions below, writes are limited to:
 
 | `--tier` | Writable |
 |---|---|
 | `0` | nothing |
-| `1` | the worktree, and a fresh scratch directory passed as `TMPDIR` |
-| `2` | the worktree, the repo except `.git/hooks`, and the scratch directory |
+| `1` | the worktree except `.git`, plus a fresh scratch directory in `TMPDIR` |
+| `2` | Tier 1 plus the main checkout except `.git/hooks`, `.git/config`, `.git/info` and `.git/worktrees` |
 
-`/dev/null`, `/dev/tty` and the random devices stay writable at every tier.
+Terminal, standard stream, null and random devices remain available. Tier 0 also denies outbound connections.
 
-```sh
-gp cage --tier 1 --phase build --repo ~/src/app --worktree ~/src/worktrees/fix-login -- cargo test
-```
-
-- `--phase build` also denies `cartridge.toml` and the cartridge's `oracle.protected` paths, and sets them to `0444` (directories `0555`) while the program runs. The modes are put back when it ends. `SIGHUP`, `SIGINT`, `SIGQUIT` and `SIGTERM` sent to `gp` are passed on to the program, so `gp` still cleans up.
+- `--phase build` denies writes to the worktree's `cartridge.toml`, protected paths and new glob matches. It blocks renames of their ancestor directories without making unrelated siblings read-only. A protected script with mode `0755` runs as `0555` and returns to `0755` on exit.
+- `SIGHUP`, `SIGINT`, `SIGQUIT` and `SIGTERM` sent to `gp` are forwarded to the program's process group. `gp` waits for the program before restoring modes and removing scratch space.
 - `--print-policy` prints the profile and exits without running anything.
 - The exit code is the program's own, or 128 + *n* when signal *n* ended it. It is 125 when the cage cannot be set up, which includes a platform without `/usr/bin/sandbox-exec`, and 2 for a usage error.
 
-A profile judges a path by its name. A protected path is therefore only as fixed as the directories above it: keep those out of reach of a rename, by protecting directories at the top of the worktree and keeping a Tier 2 worktree outside the repo. The rules are in [`crates/gp-core/src/policy.rs`](crates/gp-core/src/policy.rs) and [`crates/gp-core/src/seatbelt.rs`](crates/gp-core/src/seatbelt.rs).
+See the [write policy](crates/gp-core/src/policy.rs) and [Seatbelt compiler](crates/gp-core/src/seatbelt.rs) for the path and glob rules.
 
 ## Who grades gp
 

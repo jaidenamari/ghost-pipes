@@ -1,7 +1,6 @@
 //! Typed schema v1 of `cartridge.toml`, and its strict parser.
 //!
-//! A cartridge is the one file a repo commits to plug into `gp`. It makes seven
-//! declarations, one of them optional:
+//! An optional cartridge declares project settings. Only `schema` and `oracle` are required:
 //!
 //! | Declaration | TOML | Field of [`Cartridge`] |
 //! |---|---|---|
@@ -35,7 +34,7 @@
 //! [oracle]                                # required table
 //! protected = ["tests/**"]                # optional, default []
 //!
-//! [[oracle.exit]]                         # required, at least one
+//! [[oracle.exit]]                         # optional when protected is non-empty
 //! name = "hygiene"                        # required name, unique among exit oracles
 //! argv = ["cargo", "test"]                # required argv
 //! artifacts = ["proptest-regressions/**"] # optional, default []
@@ -78,7 +77,7 @@ use std::path::Path;
 use toml::Spanned;
 use toml::de::{DeArray, DeTable, DeValue};
 
-use crate::paths::{PathError, resolve_contained_path};
+use crate::paths::{PathError, PathRejection, resolve_contained_path};
 
 /// The name of the cartridge file, directly under the repo root.
 pub const FILE_NAME: &str = "cartridge.toml";
@@ -103,7 +102,7 @@ pub struct Cartridge {
     pub inspectors: Vec<Inspector>,
     /// `[oracle] protected`: path patterns sealed read-only during the Build step.
     pub protected_paths: Vec<String>,
-    /// `[[oracle.exit]]`: the gates `gp` runs itself before an exit unlocks, in file order. Never empty.
+    /// `[[oracle.exit]]`: the gates `gp` runs itself before an exit unlocks, in file order.
     pub exit_oracle: Vec<ExitOracle>,
     /// `[artifacts]`: the project's design / spec kit, if it declares one.
     pub artifacts: Option<Artifacts>,
@@ -345,7 +344,7 @@ pub enum ParseErrorKind {
 /// The rule a well-typed value breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum ValueRejection {
-    /// An argv, a `kinds` array or `oracle.exit` with no element, or an argv whose first element is `""`.
+    /// An argv, `kinds` or `oracle.exit` array is empty, or an argv starts with `""`.
     #[error("must not be empty")]
     Empty,
     /// A name that is not a slug `[a-z][a-z0-9_-]{0,31}`.
@@ -427,8 +426,20 @@ pub enum LoadError {
 /// The first [`LoadError`] met: the file cannot be read, is not a cartridge, or names a
 /// path that is not contained in the repo.
 pub fn load_from_repo(repo_root: &Path) -> Result<Cartridge, LoadError> {
-    let bytes =
-        fs::read(repo_root.join(FILE_NAME)).map_err(|err| LoadError::Read { kind: err.kind() })?;
+    let file = match resolve_contained_path(repo_root, FILE_NAME) {
+        Ok(contained) => contained.absolute,
+        Err(PathError {
+            reason: PathRejection::RootUnavailable { kind } | PathRejection::Io { kind },
+            ..
+        }) => return Err(LoadError::Read { kind }),
+        Err(source) => {
+            return Err(LoadError::Containment {
+                key: KeyPath::default(),
+                source,
+            });
+        }
+    };
+    let bytes = fs::read(&file).map_err(|err| LoadError::Read { kind: err.kind() })?;
     let cartridge = parse_bytes(&bytes)?;
     check_containment(repo_root, &cartridge)?;
     Ok(cartridge)
@@ -549,9 +560,6 @@ fn render_oracle(out: &mut String, cartridge: &Cartridge) {
             push_string_array(out, &cartridge.protected_paths);
             out.push('\n');
         }
-        if cartridge.exit_oracle.is_empty() {
-            out.push_str("exit = []\n");
-        }
     }
 
     for exit in &cartridge.exit_oracle {
@@ -614,7 +622,7 @@ fn write_basic_string(out: &mut impl fmt::Write, text: &str) -> fmt::Result {
         match ch {
             '"' => out.write_str("\\\"")?,
             '\\' => out.write_str("\\\\")?,
-            c if u32::from(c) < 0x20 || c == '\u{7f}' => {
+            c if c.is_ascii_control() => {
                 write!(out, "\\u{:04X}", u32::from(c))?;
             }
             c => out.write_char(c)?,
@@ -682,16 +690,10 @@ fn parse_artifact_kind(word: &str) -> Option<ArtifactKind> {
 }
 
 fn is_valid_slug(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    let mut bytes = name.bytes();
+    name.len() <= 32
+        && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 const fn value_type(val: &DeValue<'_>) -> ValueType {
@@ -750,11 +752,7 @@ impl Parser<'_> {
     }
 
     fn syntax_err(&self, message: String, offset: usize) -> ParseError {
-        ParseError {
-            kind: ParseErrorKind::Syntax { message },
-            key: KeyPath::default(),
-            line: self.line_of(offset),
-        }
+        self.err(ParseErrorKind::Syntax { message }, Vec::new(), offset)
     }
 
     fn parse(&self) -> Result<Cartridge, ParseError> {
@@ -786,10 +784,10 @@ impl Parser<'_> {
             Some(val) => self.parse_worktree(val)?,
             None => Vec::new(),
         };
-        let dev_surface = match root.get("dev_surface") {
-            Some(val) => Some(self.parse_dev_surface(val)?),
-            None => None,
-        };
+        let dev_surface = root
+            .get("dev_surface")
+            .map(|v| self.parse_dev_surface(v))
+            .transpose()?;
         let tubes = match root.get("tubes") {
             Some(val) => self.parse_tubes(val)?,
             None => BTreeMap::new(),
@@ -798,14 +796,12 @@ impl Parser<'_> {
             Some(val) => self.parse_inspectors(val)?,
             None => Vec::new(),
         };
-        let oracle_val = root
-            .get("oracle")
-            .ok_or_else(|| self.err(ParseErrorKind::MissingKey, child_key(&[], "oracle"), 0))?;
+        let oracle_val = self.require_field(root, 0, &[], "oracle")?;
         let (protected_paths, exit_oracle) = self.parse_oracle(oracle_val)?;
-        let artifacts = match root.get("artifacts") {
-            Some(val) => Some(self.parse_artifacts(val)?),
-            None => None,
-        };
+        let artifacts = root
+            .get("artifacts")
+            .map(|v| self.parse_artifacts(v))
+            .transpose()?;
 
         Ok(Cartridge {
             worktree_links,
@@ -859,20 +855,12 @@ impl Parser<'_> {
     }
 
     fn parse_schema(&self, root: &DeTable<'_>) -> Result<(), ParseError> {
+        let val = self.require_field(root, 0, &[], "schema")?;
         let path = child_key(&[], "schema");
-        let val = root
-            .get("schema")
-            .ok_or_else(|| self.err(ParseErrorKind::MissingKey, path.clone(), 0))?;
-        let Some(int) = val.get_ref().as_integer() else {
-            return Err(self.err(
-                ParseErrorKind::WrongType {
-                    expected: ValueType::Integer,
-                    found: value_type(val.get_ref()),
-                },
-                path,
-                val.span().start,
-            ));
-        };
+        let int = val
+            .get_ref()
+            .as_integer()
+            .ok_or_else(|| self.wrong_type(val, &path, ValueType::Integer))?;
         let version = i64::from_str_radix(int.as_str(), int.radix()).map_err(|_| {
             self.syntax_err(
                 format!("integer `{int}` is out of 64-bit signed range"),
@@ -908,21 +896,30 @@ impl Parser<'_> {
         Ok(())
     }
 
+    fn wrong_type(
+        &self,
+        val: &Spanned<DeValue<'_>>,
+        path: &[KeySegment],
+        expected: ValueType,
+    ) -> ParseError {
+        self.err(
+            ParseErrorKind::WrongType {
+                expected,
+                found: value_type(val.get_ref()),
+            },
+            path.to_vec(),
+            val.span().start,
+        )
+    }
+
     fn expect_table<'v>(
         &self,
         val: &'v Spanned<DeValue<'v>>,
         path: &[KeySegment],
     ) -> Result<&'v DeTable<'v>, ParseError> {
-        val.get_ref().as_table().ok_or_else(|| {
-            self.err(
-                ParseErrorKind::WrongType {
-                    expected: ValueType::Table,
-                    found: value_type(val.get_ref()),
-                },
-                path.to_vec(),
-                val.span().start,
-            )
-        })
+        val.get_ref()
+            .as_table()
+            .ok_or_else(|| self.wrong_type(val, path, ValueType::Table))
     }
 
     fn expect_array<'v>(
@@ -930,16 +927,27 @@ impl Parser<'_> {
         val: &'v Spanned<DeValue<'v>>,
         path: &[KeySegment],
     ) -> Result<&'v DeArray<'v>, ParseError> {
-        val.get_ref().as_array().ok_or_else(|| {
-            self.err(
-                ParseErrorKind::WrongType {
-                    expected: ValueType::Array,
-                    found: value_type(val.get_ref()),
+        val.get_ref()
+            .as_array()
+            .ok_or_else(|| self.wrong_type(val, path, ValueType::Array))
+    }
+
+    fn nonempty_array<'v>(
+        &self,
+        val: &'v Spanned<DeValue<'v>>,
+        path: &[KeySegment],
+    ) -> Result<&'v DeArray<'v>, ParseError> {
+        let arr = self.expect_array(val, path)?;
+        if arr.is_empty() {
+            return Err(self.err(
+                ParseErrorKind::InvalidValue {
+                    reason: ValueRejection::Empty,
                 },
                 path.to_vec(),
                 val.span().start,
-            )
-        })
+            ));
+        }
+        Ok(arr)
     }
 
     fn expect_string<'v>(
@@ -947,16 +955,9 @@ impl Parser<'_> {
         val: &'v Spanned<DeValue<'v>>,
         path: &[KeySegment],
     ) -> Result<&'v str, ParseError> {
-        val.get_ref().as_str().ok_or_else(|| {
-            self.err(
-                ParseErrorKind::WrongType {
-                    expected: ValueType::String,
-                    found: value_type(val.get_ref()),
-                },
-                path.to_vec(),
-                val.span().start,
-            )
-        })
+        val.get_ref()
+            .as_str()
+            .ok_or_else(|| self.wrong_type(val, path, ValueType::String))
     }
 
     fn expect_bool(
@@ -964,16 +965,9 @@ impl Parser<'_> {
         val: &Spanned<DeValue<'_>>,
         path: &[KeySegment],
     ) -> Result<bool, ParseError> {
-        val.get_ref().as_bool().ok_or_else(|| {
-            self.err(
-                ParseErrorKind::WrongType {
-                    expected: ValueType::Boolean,
-                    found: value_type(val.get_ref()),
-                },
-                path.to_vec(),
-                val.span().start,
-            )
-        })
+        val.get_ref()
+            .as_bool()
+            .ok_or_else(|| self.wrong_type(val, path, ValueType::Boolean))
     }
 
     fn require_field<'v>(
@@ -998,13 +992,18 @@ impl Parser<'_> {
         path: &[KeySegment],
     ) -> Result<Vec<String>, ParseError> {
         let arr = self.expect_array(val, path)?;
-        let mut out = Vec::with_capacity(arr.len());
-        for (idx, item) in arr.iter().enumerate() {
-            let item_path = child_index(path, idx);
-            let text = self.expect_string(item, &item_path)?;
-            out.push(text.to_owned());
-        }
-        Ok(out)
+        self.strings(arr, path)
+    }
+
+    fn strings(&self, arr: &DeArray<'_>, path: &[KeySegment]) -> Result<Vec<String>, ParseError> {
+        arr.iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                item.get_ref().as_str().map(str::to_owned).ok_or_else(|| {
+                    self.wrong_type(item, &child_index(path, idx), ValueType::String)
+                })
+            })
+            .collect()
     }
 
     fn parse_argv(
@@ -1012,40 +1011,25 @@ impl Parser<'_> {
         val: &Spanned<DeValue<'_>>,
         path: &[KeySegment],
     ) -> Result<Vec<String>, ParseError> {
-        let arr = self.expect_array(val, path)?;
-        if arr.is_empty() {
+        let arr = self.nonempty_array(val, path)?;
+        if let Some(first) = arr.first().filter(|v| v.get_ref().as_str() == Some("")) {
             return Err(self.err(
                 ParseErrorKind::InvalidValue {
                     reason: ValueRejection::Empty,
                 },
-                path.to_vec(),
-                val.span().start,
+                child_index(path, 0),
+                first.span().start,
             ));
         }
-        let mut out = Vec::with_capacity(arr.len());
-        for (idx, item) in arr.iter().enumerate() {
-            let item_path = child_index(path, idx);
-            let text = self.expect_string(item, &item_path)?;
-            if idx == 0 && text.is_empty() {
-                return Err(self.err(
-                    ParseErrorKind::InvalidValue {
-                        reason: ValueRejection::Empty,
-                    },
-                    item_path,
-                    item.span().start,
-                ));
-            }
-            out.push(text.to_owned());
-        }
-        Ok(out)
+        self.strings(arr, path)
     }
 
-    fn parse_unique_name(
+    fn parse_unique_name<'v>(
         &self,
-        table: &DeTable<'_>,
+        table: &'v DeTable<'v>,
         table_offset: usize,
         base: &[KeySegment],
-        seen: &mut BTreeSet<String>,
+        seen: &mut BTreeSet<&'v str>,
     ) -> Result<String, ParseError> {
         let val = self.require_field(table, table_offset, base, "name")?;
         let path = child_key(base, "name");
@@ -1059,8 +1043,7 @@ impl Parser<'_> {
                 val.span().start,
             ));
         }
-        let owned = name.to_owned();
-        if !seen.insert(owned.clone()) {
+        if !seen.insert(name) {
             return Err(self.err(
                 ParseErrorKind::InvalidValue {
                     reason: ValueRejection::Duplicate,
@@ -1069,7 +1052,7 @@ impl Parser<'_> {
                 val.span().start,
             ));
         }
-        Ok(owned)
+        Ok(name.to_owned())
     }
 
     fn parse_worktree(&self, val: &Spanned<DeValue<'_>>) -> Result<Vec<String>, ParseError> {
@@ -1149,31 +1132,29 @@ impl Parser<'_> {
             None => Vec::new(),
         };
 
-        let exit_val = self.require_field(table, val.span().start, &base, "exit")?;
+        let Some(exit_val) = table.get("exit") else {
+            if protected.is_empty() {
+                return Err(self.err(
+                    ParseErrorKind::MissingKey,
+                    child_key(&base, "exit"),
+                    val.span().start,
+                ));
+            }
+            return Ok((protected, Vec::new()));
+        };
         let exit_path = child_key(&base, "exit");
-        let exit_arr = self.expect_array(exit_val, &exit_path)?;
-        if exit_arr.is_empty() {
-            return Err(self.err(
-                ParseErrorKind::InvalidValue {
-                    reason: ValueRejection::Empty,
-                },
-                exit_path,
-                exit_val.span().start,
-            ));
-        }
-
+        let arr = self.nonempty_array(exit_val, &exit_path)?;
         let mut seen = BTreeSet::new();
-        let mut exits = Vec::with_capacity(exit_arr.len());
-        for (idx, elem) in exit_arr.iter().enumerate() {
-            let elem_path = child_index(&exit_path, idx);
-            let elem_table = self.expect_table(elem, &elem_path)?;
-            self.reject_unknown_keys(elem_table, &elem_path, &["name", "argv", "artifacts"])?;
-            let name =
-                self.parse_unique_name(elem_table, elem.span().start, &elem_path, &mut seen)?;
-            let argv_val = self.require_field(elem_table, elem.span().start, &elem_path, "argv")?;
-            let argv = self.parse_argv(argv_val, &child_key(&elem_path, "argv"))?;
-            let artifacts = match elem_table.get("artifacts") {
-                Some(v) => self.parse_string_array(v, &child_key(&elem_path, "artifacts"))?,
+        let mut exits = Vec::with_capacity(arr.len());
+        for (idx, elem) in arr.iter().enumerate() {
+            let path = child_index(&exit_path, idx);
+            let table = self.expect_table(elem, &path)?;
+            self.reject_unknown_keys(table, &path, &["name", "argv", "artifacts"])?;
+            let name = self.parse_unique_name(table, elem.span().start, &path, &mut seen)?;
+            let argv_val = self.require_field(table, elem.span().start, &path, "argv")?;
+            let argv = self.parse_argv(argv_val, &child_key(&path, "argv"))?;
+            let artifacts = match table.get("artifacts") {
+                Some(v) => self.parse_string_array(v, &child_key(&path, "artifacts"))?,
                 None => Vec::new(),
             };
             exits.push(ExitOracle {
@@ -1182,7 +1163,6 @@ impl Parser<'_> {
                 artifacts,
             });
         }
-
         Ok((protected, exits))
     }
 
@@ -1253,16 +1233,7 @@ impl Parser<'_> {
         val: &Spanned<DeValue<'_>>,
         path: &[KeySegment],
     ) -> Result<BTreeSet<ArtifactKind>, ParseError> {
-        let arr = self.expect_array(val, path)?;
-        if arr.is_empty() {
-            return Err(self.err(
-                ParseErrorKind::InvalidValue {
-                    reason: ValueRejection::Empty,
-                },
-                path.to_vec(),
-                val.span().start,
-            ));
-        }
+        let arr = self.nonempty_array(val, path)?;
         let mut out = BTreeSet::new();
         for (idx, item) in arr.iter().enumerate() {
             let item_path = child_index(path, idx);

@@ -1,22 +1,22 @@
-//! One caged run: the temporary files, the seal, the sandboxed program and its signals.
+//! One caged run: the scratch directory, the seal, the sandboxed program and its signals.
 //!
 //! Everything set up here is undone when [`run`] returns, whichever way it returns. A signal
-//! that would end `gp` is passed on to the program instead, so that `gp` outlives it and
-//! still cleans up.
+//! that would end `gp` is forwarded to the child's process group instead, so that `gp`
+//! outlives it and still cleans up.
 
 use std::fs;
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode, ExitStatus};
 use std::thread;
 use std::time::Duration;
 
 use gp_core::cartridge::Cartridge;
-use gp_core::policy::{Phase, Tier};
+use gp_core::policy::{Layout, Phase, Tier};
 use gp_core::seal::{SealManifest, seal_paths, unseal_paths};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal, kill_process_group};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 
@@ -25,30 +25,44 @@ use crate::{CageArgs, SANDBOX_EXEC, profile_of};
 /// How long to sleep between two looks at the program and at the signals received.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Runs `args.program` under `/usr/bin/sandbox-exec` and returns its exit code.
-pub(crate) fn run(
+const SCRUBBED_ENV: [&str; 4] = ["SSH_AUTH_SOCK", "TMUX", "GIT_DIR", "GIT_WORK_TREE"];
+
+/// Runs `args.program` under `/usr/bin/sandbox-exec -p` and returns its exit code.
+pub(super) fn run(
     args: &CageArgs,
+    mut layout: Layout,
     cartridge: Option<&Cartridge>,
-    home_dir: PathBuf,
 ) -> Result<ExitCode, String> {
-    let temp = TempDir::create()?;
-    let scratch_dir = (args.tier != Tier::Tier0).then(|| temp.0.join("scratch"));
-    if let Some(dir) = &scratch_dir {
-        fs::create_dir(dir).map_err(|err| format!("cannot create `{}`: {err}", dir.display()))?;
-    }
-    let (policy, profile) = profile_of(args, cartridge, home_dir, scratch_dir)?;
-    let profile_path = temp.0.join("profile.sb");
-    fs::write(&profile_path, profile)
-        .map_err(|err| format!("cannot write `{}`: {err}", profile_path.display()))?;
+    let _scratch = if args.tier == Tier::Tier0 {
+        None
+    } else {
+        let scratch = ScratchDir::create(&layout)?;
+        layout.scratch_dir = Some(scratch.0.clone());
+        Some(scratch)
+    };
+    let (policy, profile) = profile_of(args, &layout, cartridge)?;
 
     let mut command = process::Command::new(SANDBOX_EXEC);
     command
-        .arg("-f")
-        .arg(&profile_path)
+        .arg("-p")
+        .arg(&profile)
         .arg("--")
-        .args(&args.program);
-    if let Some(scratch) = &policy.scratch_write {
-        command.env("TMPDIR", scratch);
+        .args(&args.program)
+        .current_dir(&layout.worktree)
+        .process_group(0);
+
+    for name in SCRUBBED_ENV {
+        command.env_remove(name);
+    }
+    for (key, _) in std::env::vars_os() {
+        let name = key.as_encoded_bytes();
+        if name.starts_with(b"DYLD_") || name.starts_with(b"LD_") {
+            command.env_remove(key);
+        }
+    }
+    if let Some(scratch_dir) = &policy.scratch_write {
+        command.env("TMPDIR", scratch_dir);
+        command.env("TMPPREFIX", scratch_dir.join("zsh"));
     }
 
     // Signals are caught before anything is sealed: from here on none of them ends `gp`.
@@ -57,7 +71,8 @@ pub(crate) fn run(
     let _seal = match args.phase {
         Phase::Build => {
             let protected = cartridge.map_or(&[][..], |cartridge| &cartridge.protected_paths);
-            let manifest = seal_paths(&args.worktree, protected).map_err(|err| err.to_string())?;
+            let manifest =
+                seal_paths(&layout.worktree, protected).map_err(|err| err.to_string())?;
             Some(Seal(manifest))
         }
         Phase::Default => None,
@@ -66,10 +81,11 @@ pub(crate) fn run(
     let mut child = command
         .spawn()
         .map_err(|err| format!("failed to run {SANDBOX_EXEC}: {err}"))?;
+    let pgid = Pid::from_child(&child);
     loop {
         for signal in signals.pending().filter_map(Signal::from_named_raw) {
-            // The program may be gone already; the wait below finds that out.
-            let _ = kill_process(Pid::from_child(&child), signal);
+            // The process group may be gone already; the wait below finds that out.
+            let _ = kill_process_group(pgid, signal);
         }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(exit_code(status)),
@@ -102,35 +118,49 @@ impl Drop for Seal {
     }
 }
 
-/// A directory of its own in the system's temporary directory, open to its owner only and
-/// removed with everything in it when dropped.
-struct TempDir(PathBuf);
+/// A temporary scratch directory removed on drop, restoring directory permissions if needed.
+struct ScratchDir(PathBuf);
 
-impl TempDir {
-    fn create() -> Result<Self, String> {
-        let parent = std::env::temp_dir();
-        let pid = process::id();
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        let mut attempt = 0_u32;
-        loop {
-            let path = parent.join(format!("gp-cage-{pid}-{attempt}"));
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
-                Err(err) => return Err(format!("cannot create `{}`: {err}", path.display())),
-            }
+impl ScratchDir {
+    fn create(layout: &Layout) -> Result<Self, String> {
+        let parent = scratch_parent(layout);
+        let dir = tempfile::Builder::new()
+            .prefix("gp-scratch-")
+            .tempdir_in(&parent)
+            .map_err(|err| {
+                format!(
+                    "cannot create scratch directory in `{}`: {err}",
+                    parent.display()
+                )
+            })?;
+        Ok(Self(dir.keep()))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        if fs::remove_dir_all(&self.0).is_err() {
+            make_dirs_writable(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if fs::remove_dir_all(&self.0).is_err() {
-            // The program may have left directories that cannot be emptied as they are.
-            make_dirs_writable(&self.0);
-            let _ = fs::remove_dir_all(&self.0);
-        }
+/// Chooses the parent for a scratch directory, falling back to `/tmp` when `$TMPDIR` lies
+/// inside the repo, worktree or home directory.
+fn scratch_parent(layout: &Layout) -> PathBuf {
+    let default_tmp = std::env::temp_dir();
+    let Ok(tmp_c) = fs::canonicalize(&default_tmp) else {
+        return PathBuf::from("/tmp");
+    };
+    let forbidden = [&layout.repo_root, &layout.worktree, &layout.home_dir];
+    let overlaps_forbidden = forbidden
+        .iter()
+        .any(|dir| fs::canonicalize(dir).is_ok_and(|c| tmp_c.starts_with(&c)));
+    if overlaps_forbidden {
+        PathBuf::from("/tmp")
+    } else {
+        tmp_c
     }
 }
 
