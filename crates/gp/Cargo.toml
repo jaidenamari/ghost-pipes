@@ -1,0 +1,23 @@
+[package]
+name = "gp"
+description = "Ghost Pipes: a standalone CLI spine for multi-agent engineering loops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gp"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+clap.workspace = true
+gp-core.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

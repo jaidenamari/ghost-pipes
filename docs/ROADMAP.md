@@ -29,7 +29,7 @@ cartridge.toml strict parser, the platform-neutral envelope policy, the Seatbelt
 ### M1.1 Workspace skeleton + hygiene gate · #1
 
 - **Delivers:** Cargo workspace with the `gp` binary crate and a `gp-core` library crate; CI on macOS and Linux.
-- **Oracle** (integration): `assert_cmd` integration test: `gp --version` exits 0 and prints the crate version; an unknown subcommand exits 2. The hygiene gate `cargo fmt --check && cargo clippy -- -D warnings && cargo test` is green on both OSes and becomes this repo's own exit-oracle argv.
+- **Oracle** (integration): `assert_cmd` integration test: `gp --version` exits 0 and prints the crate version; `gp --help` exits 0; an unknown subcommand or flag exits 2 and is named on stderr. The hygiene gate `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` is green on both OSes and becomes this repo's own exit-oracle argv.
 - **After:** nothing · **Priority:** high
 
 ### M1.2 cartridge.toml strict parser · #2

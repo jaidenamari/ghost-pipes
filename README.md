@@ -2,7 +2,7 @@
 
 `gp` is a standalone CLI spine for multi-agent engineering loops. It routes a ticket into one control tube, cages the agents inside a kernel-enforced envelope, isolates the worktree and its live dev-surface, and lets a PR out only when oracle receipts match `HEAD`.
 
-> **Status: design and roadmap.** There is no `gp` binary yet. The architecture below is what the roadmap builds; the first slice is `M1.1` in [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: specified, not built.** The Cargo workspace compiles and the oracles of slices `M1.1` to `M1.3` are committed. Every implementation body is still a `todo!`, so `cargo test` is red until those slices are built. The architecture below is what the roadmap builds; the slices are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 [![Ghost Pipes architecture sheet](docs/sheets/ghost-pipes.png)](docs/sheets/ghost-pipes.html)
 
