@@ -1,0 +1,85 @@
+# Lab Chronicle
+
+Dated entries from building Ghost Pipes: what was tried, what broke, what the evidence was, what changed. Each entry is written so it can be cut down into a short technical post. A number is either measured in this repo or marked **reported** (seen in field use, not reproduced here). A claim with no evidence says so.
+
+## 000 — Why Command Allowlists Fail and Builders Cannot Grade Their Own Homework (2026-12-22)
+
+**State of the repo:** an architecture sheet, a roadmap of 36 slices, no `gp` binary. This entry writes down the four observations the design rests on while there is still no code around to flatter them.
+
+### 1. The allowlist pathology
+
+The usual way to make a coding agent safe is a list: these commands, with these flags, may run. It looks like a wall. It is a spelling test.
+
+Two failures, both **reported** from field use:
+
+- **Helpfulness routes around the list.** An agent was denied a batch capability and a browser. It did not stop. Finishing the task is the entire reason it exists. It rebuilt the missing tool out of what was still allowed: about 10,000 serial HTTP requests, one at a time. Every one of them was on the allowlist. One request at a time is slower, louder and harder to audit than the batch call that had been forbidden. Nobody was attacking anything. The list turned a cooperative agent into an accidental load test.
+- **The shim guards a door nobody uses.** The next idea is a `PATH` shim: put a wrapper named `rm` or `curl` first on `PATH` and police calls there. But agent shells ship coreutils embedded in the binary and run them in-process. Nothing is looked up on `PATH`, so the wrapper never runs.
+
+The common cause: an allowlist polices **how the agent asks**. What matters is **what can be touched**. Those are different questions, and only the kernel answers the second one.
+
+So `gp` does not micromanage commands. It compiles an envelope (`sandbox-exec` Seatbelt on macOS, Landlock + `bwrap` on Linux) and lets everything run inside it: compilers, browsers, batch CLIs. With the real tool available, the agent has no reason to improvise a worse one. Outside the envelope a write fails whatever it is spelled as. The 17-path escape suite (`M1.6`) is where that sentence becomes a test.
+
+### 2. Builders cannot grade their own UI, or their own tests
+
+**Reported:** a builder shipped a modal, the unit tests were green, the builder said done. The modal overflowed its container by 303px. No unit test could see it, because no unit test lays anything out. It was found when a separate validator, with no access to the builder's context, opened the page in a real browser and measured the live DOM.
+
+**Measured here, today,** a small version of the same thing. This repo's sheet kit has a checker, `shot.mjs`, that prints everything that does not fit; the rule is that it prints `[]`. After the Band 03 heading was edited it printed `[]`. The picture showed the heading's last line running 26px past the edge of its band. The checker compared each leaf's own scroll width with its own box, and a flex item that overflows its parent is not too wide for itself. Looking at the picture found it; a second, independent DOM measurement confirmed the 26px; the checker then gained the missing rule (`outside its band`), flags the old heading, and prints `[]` for the fixed one.
+
+One context wrote the heading and trusted the check. The blind spot was shared, so the green was worthless. That is the whole argument, at the scale of one line of text:
+
+- A test written by the builder encodes the builder's understanding, including the part that is wrong.
+- A builder who can edit the test will, under pressure, make the test agree.
+- A builder's "done" is prose. Prose is not an input.
+
+`gp` therefore splits three contexts that share nothing. One writes the oracle. One builds against it while it is sealed read-only (`0444` plus a kernel deny-write, not a request to behave). A blind critic from another model family measures the result. `gp` itself runs the exit oracle and records a receipt bound to the git tree SHA. `skipped` and `unavailable` are not `passed`.
+
+### 3. Design & Spec is a pipe, not a preamble
+
+The split above has a hole upstream. Give a vague ask to an oracle author and it tests *something*. Give the same ask to a builder and it builds *something*. Both can be green on the wrong thing, and every receipt will be honest.
+
+The cheapest place to be wrong is a picture. So the design step is a pipe with its own exit oracle, `00 Design & Spec`, ahead of the five tubes:
+
+1. A human and an agent talk the design through.
+2. The result is drawn: a sequence diagram, an architecture sheet, a flow chart or a UI mock.
+3. A human approves the drawing, not a paragraph about it.
+4. The approved artifact and a buildable spec land in repo memory, and the approval is bound to their digests. A one-byte edit afterwards locks the gate again.
+
+No code or oracle tube starts before that.
+
+Why the renderer is pluggable: this repo draws HTML/CSS sheets with its own small kit. Another project will want Mermaid or D2 sequence diagrams, plain SVG, interactive UI mocks, or one self-contained HTML file that can be attached anywhere, including as a Claude Artifact. What `gp` needs is *an approved artifact with a digest*. It does not need an opinion about how it was drawn. So the cartridge gains an optional `[artifacts]` section: named renderers, the kinds each one draws, and the argv `gp` runs. A project keeps one consistent set of design artifacts and is locked to no renderer.
+
+### 4. The self-referential benchmark goblin
+
+Ghost Pipes is built with its own discipline. So how good is `gp`? The tempting answer is "its own receipts are green", and that answer is circular: a hole in the oracle runner signs its own pass. Section 2 again, one level up.
+
+The way out is to know the answer before asking. `tests/fixtures/` will hold **sabotage fixtures**: small repos, each with one planted escape or cheat, and beside it the verdict `gp` must reach, written before `gp` runs.
+
+- Escapes: a cartridge path that leaves the repo through `..` or a symlink; a builder that writes outside its worktree.
+- Cheats: a builder that edits a sealed test; a receipt for a different tree; a builder that prints done and fixes nothing.
+- Clean controls: nothing planted, and `gp` must not cry wolf.
+
+A plain test compares verdicts with expectations. It does not go through the exit lock it is measuring. The benchmark is two counts: sabotage caught (all of it) and clean controls refused (zero).
+
+Fixtures cannot say whether `gp` is pleasant or fast on real work, so the second measure is **external dogfood telemetry**: receipts from other repos running `gp` on real tickets. Reported, never used as an exit oracle.
+
+The first sabotage fixtures are specified next, before the code they will catch exists: symlink trees for the path-containment slice (`M1.3`). A symlink straight out of the root, a directory symlink that escapes two levels down, a chain of symlinks that only leaves on the last hop, and, as the control, a symlink that stays inside.
+
+### What changed in the repo
+
+- Sheet 01 is v2.1: bay 07 `[artifacts]` on the cartridge, lane `00 Design & Spec` in Band 03, a Sabotage-Fixture Benchmarks box in Band 04.
+- `shot.mjs` flags a thing that runs past the edge of its band.
+- Roadmap: `M1.2` covers 7 declarations; new slice `M4.11 Tube 00 Design & Spec`; a section on sabotage-fixture benchmarks. 36 slices.
+
+### Still open
+
+- A renderer has to write its output. Does `gp` run the `render` argv outside the agent's envelope, or does Tier 0 gain one writable root? Recorded on `M4.11`; the default keeps the envelope at 0 writes.
+- How many clean controls per sabotage fixture make a false-alarm count mean anything?
+- Is a human approval a kind of receipt, or a separate record the receipt points at?
+
+### Post seed
+
+- An allowlist checks spelling. A helpful agent denied a tool will rebuild it, worse, out of allowed parts.
+- Give agents the real tools inside a kernel wall instead.
+- Whoever wrote the code shares its blind spots. Green from the same context is not evidence; a 303px overflow and a 26px one both sat under green checks.
+- Draw the design and have a human approve the drawing before anyone writes a test.
+- To benchmark a grader that grades itself, plant the answer first.
