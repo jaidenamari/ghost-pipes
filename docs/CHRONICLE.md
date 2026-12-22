@@ -83,3 +83,33 @@ The first sabotage fixtures are specified next, before the code they will catch 
 - Whoever wrote the code shares its blind spots. Green from the same context is not evidence; a 303px overflow and a 26px one both sat under green checks.
 - Draw the design and have a human approve the drawing before anyone writes a test.
 - To benchmark a grader that grades itself, plant the answer first.
+
+## 001 — A Strict Cartridge and a Path That Cannot Leave (2026-12-22)
+
+**State of the repo:** `M1.1`, `M1.2` and `M1.3` are built. 47 tests pass on macOS (5 CLI, 27 parser, 15 containment), at the default case counts and again with `PROPTEST_CASES=4000`. `cargo fmt` and `cargo clippy -D warnings` are clean. The Linux half of the CI matrix has not run yet.
+
+### Invariants now held
+
+- **CLI.** `--version` and `--help` exit 0 on stdout. An unknown token exits 2 and is named on stderr, with nothing on stdout.
+- **Parser.** `parse(render(c)) == c`. An unknown key, a wrong type, a missing key or a rule-breaking value gets its exact dotted path and 1-based line. Any bytes give `Ok` or `Err`, never a panic.
+- **Containment.** An accepted path is under the canonical root. A symlink is judged by where its whole chain ends. `..` is resolved before any symlink is looked at.
+
+### Did the tests stay honest?
+
+- The test files were byte-identical to the commit that introduced them when the build was handed over. Only comments changed afterwards.
+- **Reported** by the oracle author: 30 of 30 seeded mutants killed, against a throwaway reference implementation at 4000 cases per property. Not rerun here.
+- **Measured here**, against the real implementation: 22 fresh mutants at the default case counts, 21 killed. The survivor raised the slug limit from 32 to 33 bytes. The generator draws a 33-byte name in about 0.3% of cases, so 256 cases often miss it; 4000 cases killed it. The parser itself refuses 33 bytes.
+
+### Edge cases probed by hand
+
+- Arrays, inline tables, dotted keys and headers nested 100,000 deep: a syntax error, no stack overflow.
+- `schema` as hex, octal, binary, `+1`, out of 64-bit range, float and date; a byte-order mark; CRLF; control characters through a round trip.
+- A sibling directory sharing the root's name as a prefix (`root-evil`): refused as an escape.
+- A 50-link chain that does not loop: refused as an I/O error, because the OS gives up first. An unreadable directory and a 300-byte name: I/O errors too.
+- Arguments that are not UTF-8, and a closed stdout: no panic.
+
+### Still open
+
+- Nothing calls containment when a cartridge is loaded: `parse_str` keeps path strings as written, and `resolve_contained_path` is a separate call. Whatever loads a cartridge from disk has to make it.
+- The 33-byte slug deserves a fixed example, not a lucky draw.
+- On a case-insensitive filesystem `relative` keeps the case as written and `absolute` has the case on disk. Policy code should compare `absolute`.

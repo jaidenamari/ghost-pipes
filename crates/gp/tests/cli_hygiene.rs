@@ -1,4 +1,4 @@
-//! Oracle for slice M1.1: the hygiene of the `gp` command line.
+//! The `gp` command-line contract: exit codes, output streams and refusals.
 //!
 //! `gp --version` exits 0 and prints the crate version; `gp --help` exits 0; an unknown
 //! subcommand or flag exits 2 and says which token it did not know.

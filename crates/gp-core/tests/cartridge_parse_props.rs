@@ -1,7 +1,7 @@
-//! Oracle for slice M1.2: the strict `cartridge.toml` parser.
+//! Properties of the strict `cartridge.toml` parser.
 //!
-//! The oracle never asks `gp_core` what the right answer is. It has its own statement of
-//! the schema (`blocks`, `known_keys`, `model_table`), its own TOML writer that knows the
+//! Expected results never come from `gp_core`. The tests hold their own statement of the
+//! schema (`blocks`, `known_keys`, `model_table`), their own TOML writer that knows the
 //! line every key lands on (`lay_out`), and a reference TOML parser (the `toml` crate)
 //! to keep that writer honest.
 //!
@@ -323,7 +323,7 @@ fn full_cartridge() -> Cartridge {
 }
 
 // ---------------------------------------------------------------------------------------
-// The oracle's own TOML writer: one key per line, and it knows which line
+// The reference TOML writer: one key per line, and it knows which line
 // ---------------------------------------------------------------------------------------
 
 /// A TOML value the writer can spell on one line.
@@ -1206,7 +1206,7 @@ proptest! {
         prop_assert_eq!(render(&cartridge.clone()), text);
     }
 
-    /// `parse` is checked without `render`: documents written by the oracle's own writer,
+    /// `parse` is checked without `render`: documents written by the reference writer,
     /// with defaults left out or spelled out, with `\n` or `\r\n`.
     #[test]
     fn a_document_written_by_hand_parses_to_its_cartridge(
@@ -1587,11 +1587,11 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------------------
-// The harness, checked against the reference parser (green before any parser exists)
+// The harness, checked against the reference parser alone
 // ---------------------------------------------------------------------------------------
 
 proptest! {
-    /// The oracle's writer says what it means: the reference parser reads its documents
+    /// The reference writer says what it means: the reference parser reads its documents
     /// as the canonical value, and every line it claims for a header or a key holds it.
     #[test]
     fn harness_the_writer_agrees_with_the_reference_parser(

@@ -1,4 +1,4 @@
-//! Repo-relative path containment: every path a cartridge names stays under the repo root.
+//! Repo-relative path containment: a resolved cartridge path stays under the repo root.
 //!
 //! A cartridge path is a `/`-separated string relative to the repo root.
 //! [`resolve_contained_path`] turns it into a [`ContainedPath`] or says exactly why not.
@@ -37,8 +37,9 @@
 //! that holds `link`, whatever `link` points at. This is safe only because callers use the
 //! [`ContainedPath`] and never join the raw string onto the root themselves.
 
+use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// A cartridge path proven to stay under the repo root.
 ///
@@ -123,6 +124,162 @@ pub enum PathRejection {
 /// order of the [module docs](self). The four lexical rejections do not depend on the
 /// filesystem: they are returned even when `root` does not exist.
 pub fn resolve_contained_path(root: &Path, raw: &str) -> Result<ContainedPath, PathError> {
-    let _ = (root, raw);
-    todo!("M1 builder")
+    let stack = normalize_lexical(raw).map_err(|reason| path_err(raw, reason))?;
+    let root_c = fs::canonicalize(root)
+        .map_err(|err| path_err(raw, PathRejection::RootUnavailable { kind: err.kind() }))?;
+    let root_meta = fs::metadata(&root_c)
+        .map_err(|err| path_err(raw, PathRejection::RootUnavailable { kind: err.kind() }))?;
+    if !root_meta.is_dir() {
+        return Err(path_err(
+            raw,
+            PathRejection::RootUnavailable {
+                kind: io::ErrorKind::NotADirectory,
+            },
+        ));
+    }
+
+    let relative: PathBuf = stack.iter().collect();
+    let mut resolved = root_c.clone();
+
+    for (idx, name) in stack.iter().enumerate() {
+        let candidate = resolved.join(name);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let tail: PathBuf = stack[idx..].iter().collect();
+                return Ok(ContainedPath {
+                    relative,
+                    absolute: resolved.join(tail),
+                });
+            }
+            Err(err) => {
+                return Err(path_err(raw, PathRejection::Io { kind: err.kind() }));
+            }
+        };
+
+        if meta.file_type().is_symlink() {
+            let link: PathBuf = stack[..=idx].iter().collect();
+            let target = match fs::canonicalize(&candidate) {
+                Ok(target) => target,
+                Err(err) => {
+                    let reason = match err.kind() {
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                            PathRejection::DanglingSymlink { link }
+                        }
+                        _ if detect_symlink_loop(&candidate) => PathRejection::SymlinkLoop { link },
+                        kind => PathRejection::Io { kind },
+                    };
+                    return Err(path_err(raw, reason));
+                }
+            };
+            if !target.starts_with(&root_c) {
+                return Err(path_err(raw, PathRejection::SymlinkEscape { link }));
+            }
+            resolved = target;
+        } else {
+            resolved = fs::canonicalize(&candidate)
+                .map_err(|err| path_err(raw, PathRejection::Io { kind: err.kind() }))?;
+            if !resolved.starts_with(&root_c) {
+                let link: PathBuf = stack[..=idx].iter().collect();
+                return Err(path_err(raw, PathRejection::SymlinkEscape { link }));
+            }
+        }
+    }
+
+    Ok(ContainedPath {
+        relative,
+        absolute: resolved,
+    })
+}
+
+fn path_err(raw: &str, reason: PathRejection) -> PathError {
+    PathError {
+        raw: raw.to_owned(),
+        reason,
+    }
+}
+
+fn normalize_lexical(raw: &str) -> Result<Vec<&str>, PathRejection> {
+    if raw.is_empty() {
+        return Err(PathRejection::Empty);
+    }
+    if raw.contains('\0') {
+        return Err(PathRejection::NulByte);
+    }
+    if raw.starts_with('/') {
+        return Err(PathRejection::Absolute);
+    }
+    let mut stack = Vec::new();
+    for segment in raw.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err(PathRejection::ParentEscape);
+                }
+            }
+            name => stack.push(name),
+        }
+    }
+    Ok(stack)
+}
+
+fn detect_symlink_loop(start: &Path) -> bool {
+    const MAX_HOPS: usize = 64;
+    let mut hops = 0usize;
+    let mut current_path = start.to_path_buf();
+
+    loop {
+        let components: Vec<_> = current_path.components().collect();
+        let mut expanded = None;
+        let mut prefix = PathBuf::new();
+
+        for (idx, comp) in components.iter().enumerate() {
+            match comp {
+                Component::RootDir => prefix.push(comp),
+                Component::Prefix(p) => prefix.push(p.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    prefix.pop();
+                }
+                Component::Normal(name) => {
+                    prefix.push(name);
+                    if let Ok(meta) = fs::symlink_metadata(&prefix)
+                        && meta.file_type().is_symlink()
+                    {
+                        hops += 1;
+                        if hops > MAX_HOPS {
+                            return true;
+                        }
+                        let Ok(target) = fs::read_link(&prefix) else {
+                            return false;
+                        };
+                        let mut next = if target.is_absolute() {
+                            target
+                        } else {
+                            prefix
+                                .parent()
+                                .map_or_else(PathBuf::new, Path::to_path_buf)
+                                .join(target)
+                        };
+                        for rest in &components[idx + 1..] {
+                            next.push(rest);
+                        }
+                        expanded = Some(next);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(next) = expanded else {
+            return false;
+        };
+        current_path = next;
+    }
 }

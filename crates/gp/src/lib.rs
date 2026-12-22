@@ -1,9 +1,10 @@
 //! The `gp` command line, as a library so that it can be driven in-process.
 //!
-//! Slice `M1.1` delivers only the skeleton: `gp --version`, `gp --help`, and a hard
-//! refusal of anything else. Later slices add subcommands to [`Cli`].
+//! [`Cli`] declares every argument `gp` accepts. Anything it does not declare is refused:
+//! see [`run`] for the exit codes and output streams.
 
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -15,7 +16,7 @@ pub struct Cli {}
 
 /// Runs `gp` with `args` (the first one is the program name) and returns its exit code.
 ///
-/// The contract, pinned by `tests/cli_hygiene.rs`:
+/// The contract:
 ///
 /// - `--version` and `-V` print exactly `gp <crate version>` and a newline on stdout,
 ///   nothing on stderr, and exit 0.
@@ -28,6 +29,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    drop(args.into_iter());
-    todo!("M1 builder")
+    match Cli::try_parse_from(args) {
+        Ok(_cli) => ExitCode::SUCCESS,
+        Err(err) => {
+            if err.use_stderr() {
+                let _ = write!(std::io::stderr(), "{}", err.render());
+            } else {
+                let _ = write!(std::io::stdout(), "{}", err.render());
+            }
+            ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2))
+        }
+    }
 }

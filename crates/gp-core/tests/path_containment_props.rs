@@ -1,4 +1,4 @@
-//! Oracle for slice M1.3: cartridge path containment.
+//! Path containment invariants: a resolved cartridge path stays under the repo root.
 //!
 //! Three layers, each independent of `gp_core`'s own code:
 //!
@@ -8,7 +8,7 @@
 //! 2. The operating system decides generated trees that do hold symlinks: a path is
 //!    contained iff every prefix of it canonicalizes to somewhere under the canonical
 //!    root.
-//! 3. Sabotage fixtures: hand-built trees with one planted symlink escape each, and the
+//! 3. Escape fixtures: hand-built trees with one planted symlink escape each, and the
 //!    exact verdict expected, next to controls that must pass.
 
 #![cfg(unix)]
@@ -363,7 +363,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------------------
-// 3. Sabotage fixtures and their controls
+// 3. Escape fixtures and their controls
 // ---------------------------------------------------------------------------------------
 
 fn escape(lab: &Lab, raw: &str, link: &str) {

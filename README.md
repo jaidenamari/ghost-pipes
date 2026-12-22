@@ -2,7 +2,7 @@
 
 `gp` is a standalone CLI spine for multi-agent engineering loops. It routes a ticket into one control tube, cages the agents inside a kernel-enforced envelope, isolates the worktree and its live dev-surface, and lets a PR out only when oracle receipts match `HEAD`.
 
-> **Status: specified, not built.** The Cargo workspace compiles and the oracles of slices `M1.1` to `M1.3` are committed. Every implementation body is still a `todo!`, so `cargo test` is red until those slices are built. The architecture below is what the roadmap builds; the slices are in [docs/ROADMAP.md](docs/ROADMAP.md).
+This page describes the design. Its delivery is tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 [![Ghost Pipes architecture sheet](docs/sheets/ghost-pipes.png)](docs/sheets/ghost-pipes.html)
 
@@ -60,14 +60,16 @@ While a ticket's shape is still open it goes through `00 Design & Spec` first: a
 
 An oracle receipt records `argv`, the git tree SHA, the exit code, the status (`passed`, `failed`, `skipped` or `unavailable`) and artifact hashes such as 1920x1080 screenshot PNGs or proptest seeds. When every required oracle has a `passed` receipt for the tree at `HEAD`, the exit manifold opens:
 
-1. Atomic commit slices
+1. Atomic commits
 2. Contract PR + visual / oracle receipts
 3. Post-PR review zeroing
 4. Safe worktree & dev-surface reap, then durable findings graduate into repo memory
 
-## A cartridge, sketched
+## A cartridge
 
-Draft shape only. The strict parser of slice `M1.2` is the source of truth and will reject anything it does not know.
+`cartridge.toml` is parsed strictly. An unknown key, a wrong type, a missing required key or a value that breaks a rule is an error that names the key's dotted path and its line. The full schema is documented in [`crates/gp-core/src/cartridge.rs`](crates/gp-core/src/cartridge.rs).
+
+Paths are relative to the repo root. Resolution refuses an absolute path, a `..` that climbs above the root, and a symlink that ends outside it, dangles or loops; the exact rule is in [`crates/gp-core/src/paths.rs`](crates/gp-core/src/paths.rs).
 
 ```toml
 schema = 1
@@ -110,35 +112,26 @@ kinds  = ["sequence", "flow"]
 render = ["mmdc", "--input"]
 ```
 
-## Roadmap
-
-36 slices in 5 milestones. Each slice names its exact invariant or property-test oracle; see [docs/ROADMAP.md](docs/ROADMAP.md).
-
-| Milestone | Slices | Scope |
-|---|---|---|
-| M1 Cartridge Schema & OS Sandbox Envelope | 8 | strict `cartridge.toml` parser, Seatbelt profile compiler, Landlock + `bwrap` backend, 17-path escape suite, oracle-seal tests |
-| M2 Worktree & Ephemeral Dev-Surface Manager | 6 | safe worktree bootstrap, `dev_surface` attach/teardown lease, dirty/unpushed reap guard |
-| M3 Unbribable Oracle Runner & Receipt Ledger | 7 | out-of-band gate execution, tree-SHA binding, 4-valued status, artifact digests, exit lock |
-| M4 Switchboard, 5 Tube Runners & OSC 7501 CLI | 11 | `gp intake`, `gp run`, role-split context handoff, the Design & Spec pipe and the five tubes, native `OSC 7501` status |
-| M5 Reference Cartridges & Field Guide | 4 | Rust and full-stack Docker/web example cartridges, field guide, architecture write-up |
-
 ## Who grades gp
 
 `gp` is built with its own discipline, so a `gp` receipt cannot be the measure of `gp`. Two things outside that loop are:
 
-- **Sabotage fixtures** in `tests/fixtures/`: small repos, each with one planted escape or cheat and the verdict `gp` must reach written beside it before `gp` runs. A plain test compares the two. The benchmark is how much planted sabotage is caught (all of it) and how many clean controls are refused (none).
+- **Sabotage fixtures**: small trees, each with one planted escape or cheat and the verdict `gp` must reach written beside it before `gp` runs. A plain test compares the two. The benchmark is how much planted sabotage is caught (all of it) and how many clean controls are refused (none).
 - **External dogfood telemetry**: receipts from other repos running `gp` on real tickets. Reported, never used as an exit oracle.
 
 The reasoning, with the field observations behind it, is entry `000` of the lab chronicle: [docs/CHRONICLE.md](docs/CHRONICLE.md).
 
 ## Working in this repo
 
-Issues and milestones live in `.chainlink/` ([Chainlink](https://github.com/dollspace-gay/chainlink)):
+The hygiene gate:
 
 ```sh
-chainlink milestone list
-chainlink issue ready
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
+
+Issues live in `.chainlink/` ([Chainlink](https://github.com/dollspace-gay/chainlink)); `chainlink issue ready` lists what can start.
 
 The sheet is one HTML file drawn to [`docs/sheets/SPEC.md`](docs/sheets/SPEC.md). To re-render it, with `playwright-core` and a Chromium available (`PLAYWRIGHT_CORE` and `CHROMIUM` override where they are found):
 
