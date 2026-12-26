@@ -1,13 +1,30 @@
-# Ghost Pipes Repository Standards
+# Ghost Pipes
 
-1. **Zero Self-Referential Build Scaffolding in Product Files**:
-   - `README.md`, `crates/*/src/**`, and `crates/*/tests/**` must read like a timeless, refined open-source Rust project (`ripgrep`, `jj`, `tokio`).
-   - NEVER reference milestone or slice numbers (`M1.1`, `M1.2`, `slice`), workflow phases (`Phase A`, `Phase B`, `oracle for slice...`), or construction meta-commentary (`"There is no gp binary yet"`, `"stubbed for builder"`) inside `README.md`, `src/`, or `tests/`.
-   - Document **domain behavior, types, and invariants** directly. Keep milestone/slice tracking strictly inside `.chainlink`, `docs/ROADMAP.md`, and `docs/CHRONICLE.md`.
-2. **Public-Repo Hygiene**:
-   - Include zero private company names, internal hostnames, employee names, or proprietary repo names anywhere in commits, code, tests, or docs.
-   - Use repo-local git author (`lessthanthreepc@gmail.com`) and omit `Co-Authored-By` or AI trailers from commit messages.
-3. **Neutral POSIX Conformance Vocabulary**:
-   - Frame boundary and containment properties in standard systems/refinement terminology (`path_containment_invariants`, `tier_write_bounds`, `readonly_mode_preservation`).
-4. **Rust Craft**:
-   - Zero `unwrap()` / `expect()` in library error paths; all `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo fmt --all -- --check` gates must pass cleanly.
+Vendor-agnostic arcane workflow shelf and deterministic `gp` switchboard & CLI imbuer.
+
+## Commands
+
+| Purpose | Command |
+| --- | --- |
+| Build release | `cargo build --release` |
+| Test & lint | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` |
+| Self-hygiene | `cargo run --release -- hygiene` |
+| Install local | `rm -f ~/.local/bin/gp && install -m 0755 target/release/gp ~/.local/bin/gp && codesign -f -s - ~/.local/bin/gp` |
+
+## Layout
+
+| Path | Owns |
+| --- | --- |
+| `baseline/WORKER.md` | Universal worker laws imbued on every task (`<= 28` lines) |
+| `skills/<name>/SKILL.md` | Composable workflow skills + `references/*.md` |
+| `templates/AGENTS.md` | Starter repo contract (`@AGENTS.md` convention) |
+| `crates/gp` | Single-binary `gp` CLI (`skill`, `workflows`, `imbue`, `open`, `board`, `close`, `hygiene`) |
+| `UPSTREAM.md` | Pinned upstream provenance and MIT attribution |
+
+## Laws
+
+- **One clean tree (`ΔConcepts <= 0`)**: Extend existing modules instead of spawning parallel files. Keep `crates/gp` compact and test-to-source byte ratio `<= 0.55:1`.
+- **Promise-based tests**: Every test guards a named contract against a plausible breaking edit; no happy-path padding or mock theater.
+- **Rust craft**: Forbid `unsafe`, zero `unwrap()`/`expect()` in library/CLI error paths, clean `fmt` + `clippy -D warnings`.
+- **Hygiene**: `CLAUDE.md` stays `@AGENTS.md`; zero bare `TODO`/`FIXME`, changelog comments, sleep-polls, scratch files, private names, or `Co-Authored-By` trailers.
+- **Local git only**: Never push without explicit instruction; keep repo-local author configured.
