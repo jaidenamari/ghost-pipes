@@ -3,16 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{git, git_ok, has_ext, repo_root};
-
-const NARRATION: &[&str] = &[
-    "previously,",
-    "previously ",
-    "used to ",
-    "now uses",
-    "no longer",
-    "added for",
-];
+use crate::{diff_changed_paths, git, git_status_z, has_ext, repo_root, verify_commit};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiffMass {
@@ -40,24 +31,51 @@ pub fn is_test_path(path: &str) -> bool {
     let lc = path.replace('\\', "/").to_ascii_lowercase();
     let mut parts = lc.split('/').rev();
     let file = parts.next().unwrap_or("");
-    let name_hit = file.contains('.') && (file.contains("test") || file.contains("spec"));
-    parts.any(|d| d.starts_with("test")) || name_hit
+    if parts.any(|d| {
+        matches!(
+            d,
+            "test" | "tests" | "__tests__" | "spec" | "specs" | "e2e" | "benches"
+        )
+    }) {
+        return true;
+    }
+    let stem = file.split('.').next().unwrap_or("");
+    stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || stem.ends_with("_spec")
+        || file.contains(".test.")
+        || file.contains(".spec.")
 }
 
-fn resolve_base(repo: &Path, base: Option<&str>) -> Option<String> {
+fn is_doc_exempt(path: &str) -> bool {
+    has_ext(path, &["md", "mdx", "txt", "lock"])
+}
+
+fn resolve_base(repo: &Path, base: Option<&str>) -> Result<Option<String>, String> {
     if let Some(b) = base {
-        return Some(b.into());
+        return verify_commit(repo, b).map(|_| Some(b.to_string()));
     }
-    git_ok(repo, &["rev-parse", "--verify", "HEAD"]).then(|| "HEAD".into())
+    Ok(verify_commit(repo, "HEAD").ok().map(|_| "HEAD".to_string()))
 }
 
 #[must_use]
 pub fn compute_numstat(repo: &Path, base: Option<&str>) -> DiffMass {
     let mut mass = DiffMass::default();
-    let Some(rev) = resolve_base(repo, base) else {
+    let Ok(Some(rev)) = resolve_base(repo, base) else {
         return mass;
     };
-    let Ok(out) = git(repo, &["diff", "--numstat", &rev]) else {
+    let Ok(out) = git(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-renames",
+            "--numstat",
+            &rev,
+        ],
+    ) else {
         return mass;
     };
     for line in out.lines() {
@@ -86,28 +104,62 @@ pub fn run_hygiene(
     let root = repo_root(repo_dir)?;
     let mut findings = Vec::new();
     let claude = root.join("CLAUDE.md");
-    if root.join("AGENTS.md").is_file() && claude.is_file() {
-        let txt = fs::read_to_string(&claude).map_err(|e| format!("read CLAUDE.md: {e}"))?;
-        if txt.trim() != "@AGENTS.md" {
-            findings.push("CLAUDE.md must be exactly '@AGENTS.md' when AGENTS.md exists".into());
+    if root.join("AGENTS.md").is_file() {
+        if claude.is_file() {
+            let txt = fs::read_to_string(&claude).map_err(|e| format!("read CLAUDE.md: {e}"))?;
+            if txt.trim() != "@AGENTS.md" {
+                findings
+                    .push("CLAUDE.md must be exactly '@AGENTS.md' when AGENTS.md exists".into());
+            }
+        } else {
+            findings
+                .push("CLAUDE.md is missing (must be '@AGENTS.md' when AGENTS.md exists)".into());
         }
     }
-    let resolved_base = resolve_base(&root, base);
+
+    let resolved_base = resolve_base(&root, base)?;
     let mass = compute_numstat(&root, resolved_base.as_deref());
-    if let Some(ref rev) = resolved_base
-        && let Ok(diff) = git(&root, &["diff", "--unified=0", "--no-color", rev])
-    {
+    let status = git_status_z(&root)?;
+
+    let mut scratch_candidates = status.dirty_non_ignored.clone();
+    if let Some(ref rev) = resolved_base {
+        let diff = git(
+            &root,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-renames",
+                "--unified=0",
+                "--no-color",
+                rev,
+            ],
+        )?;
         scan_unified_diff(&diff, &mut findings);
-    }
-    if let Ok(st) = git(&root, &["status", "--porcelain", "--untracked-files=all"]) {
-        for line in st.lines() {
-            if let Some(p) = line.strip_prefix("?? ").map(str::trim)
-                && has_ext(p, &["bak", "orig", "tmp"])
-            {
-                findings.push(format!("untracked scratch file: {p}"));
+        for p in diff_changed_paths(&root, rev)? {
+            if !scratch_candidates.contains(&p) {
+                scratch_candidates.push(p);
             }
         }
     }
+
+    for p in &status.untracked {
+        if is_doc_exempt(p) {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(root.join(p)) {
+            for line in content.lines() {
+                scan_added_line(p, line, &mut findings);
+            }
+        }
+    }
+
+    for p in scratch_candidates {
+        if has_ext(&p, &["bak", "orig", "tmp"]) && root.join(&p).exists() {
+            findings.push(format!("scratch file: {p}"));
+        }
+    }
+
     #[allow(clippy::cast_precision_loss)]
     let ratio = (mass.test_added as f64 / mass.src_added.max(1) as f64 * 100.0).round() / 100.0;
     let warn = mass.test_added > 40 && mass.test_added > 3 * mass.src_added.max(1);
@@ -133,69 +185,103 @@ pub fn scan_unified_diff(diff: &str, findings: &mut Vec<String>) {
     let mut file = String::new();
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("+++ b/") {
-            file = rest.trim().into();
+            file = rest.trim_end_matches('\t').into();
             continue;
         }
         if line.starts_with("+++ ")
             || !line.starts_with('+')
             || file.is_empty()
-            || has_ext(&file, &["md", "mdx", "txt", "lock"])
+            || is_doc_exempt(&file)
         {
             continue;
         }
-        let added = &line[1..];
-        if let Some(c) = extract_comment(added) {
-            if has_bare_todo(c) {
-                findings.push(format!(
-                    "{file}: bare TODO/FIXME without #<issue>: {}",
-                    added.trim()
-                ));
-            }
-            let lc = c.to_ascii_lowercase();
-            if NARRATION.iter().any(|p| lc.contains(p)) {
-                findings.push(format!(
-                    "{file}: changelog narration comment: {}",
-                    added.trim()
-                ));
-            }
-        }
-        if is_test_path(&file)
-            && ["sleep(", "waitForTimeout(", "Bun.sleep("]
-                .iter()
-                .any(|p| added.contains(p))
-        {
-            findings.push(format!("{file}: sleep-poll in test: {}", added.trim()));
-        }
+        scan_added_line(&file, &line[1..], findings);
+    }
+}
+
+fn scan_added_line(file: &str, added: &str, findings: &mut Vec<String>) {
+    if let Some(c) = extract_comment(added)
+        && has_bare_todo(c)
+    {
+        findings.push(format!(
+            "{file}: bare TODO/FIXME without #<issue>: {}",
+            added.trim()
+        ));
     }
 }
 
 fn extract_comment(line: &str) -> Option<&str> {
     let t = line.trim_start();
-    for pfx in ["//", "/*", "*", "--", "#"] {
-        if let Some(rest) = t.strip_prefix(pfx) {
-            return Some(rest);
+    if t.starts_with("#[") || t.starts_with("#!") {
+        // Rust attribute or shebang; still scan for trailing inline comment below.
+    } else {
+        for pfx in ["//", "/*", "*", "<!--", "--", "#"] {
+            if let Some(rest) = t.strip_prefix(pfx) {
+                return Some(rest);
+            }
         }
     }
     let (mut sq, mut dq, mut esc, b) = (false, false, false, line.as_bytes());
-    for (i, &c) in b.iter().enumerate() {
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
         if esc {
             esc = false;
         } else if c == b'\\' && (sq || dq) {
             esc = true;
-        } else if c == b'\'' && !dq {
-            sq = !sq;
         } else if c == b'"' && !sq {
             dq = !dq;
+        } else if c == b'\'' && !dq {
+            if sq {
+                sq = false;
+            } else if !is_rust_lifetime(b, i) && has_closing_squote(b, i + 1) {
+                sq = true;
+            }
         } else if !sq && !dq {
             if b[i..].starts_with(b"//") || b[i..].starts_with(b"/*") {
                 return Some(&line[i + 2..]);
             }
-            if c == b'#' && i > 0 && b[i - 1].is_ascii_whitespace() {
+            if b[i..].starts_with(b"<!--") {
+                return Some(&line[i + 4..]);
+            }
+            if b[i..].starts_with(b"--") && i > 0 && b[i - 1].is_ascii_whitespace() {
+                return Some(&line[i + 2..]);
+            }
+            if c == b'#'
+                && i > 0
+                && b[i - 1].is_ascii_whitespace()
+                && !matches!(b.get(i + 1), Some(b'[' | b'!'))
+            {
                 return Some(&line[i + 1..]);
             }
         }
+        i += 1;
     }
     None
+}
+
+fn is_rust_lifetime(b: &[u8], i: usize) -> bool {
+    let after = &b[i + 1..];
+    let len = after
+        .iter()
+        .take_while(|&&ch| ch.is_ascii_alphanumeric() || ch == b'_')
+        .count();
+    len > 0 && after[0].is_ascii_alphabetic() && after.get(len) != Some(&b'\'')
+}
+
+fn has_closing_squote(b: &[u8], mut i: usize) -> bool {
+    let mut esc = false;
+    while i < b.len() {
+        if esc {
+            esc = false;
+        } else if b[i] == b'\\' {
+            esc = true;
+        } else if b[i] == b'\'' {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn has_bare_todo(comment: &str) -> bool {

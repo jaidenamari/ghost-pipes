@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::hygiene::{DiffMass, compute_numstat, run_hygiene};
 use crate::workflows::{
-    Harness, Role, WorkflowOpts, compile_bundle, diff_paths, find_tube, parse_workflow_csv,
-    prepare_imbue, resolve_tube_workflows,
+    Harness, Role, WorkflowOpts, compile_bundle, find_tube, parse_workflow_csv, prepare_imbue,
+    resolve_tube_workflows,
 };
 use crate::{
-    atomic_write, git, git_ok, gp_state_dir, has_ext, repo_key, repo_root, utc_now_iso, write_json,
+    atomic_write, diff_changed_paths, git, git_ok, git_status_z, gp_state_dir, has_ext, repo_key,
+    repo_root, utc_now_iso, write_json, write_working_tree,
 };
 
 fn default_stage() -> String {
@@ -60,6 +61,8 @@ pub struct CloseArgs {
     pub gate: Option<String>,
     #[arg(long)]
     pub remove_worktree: bool,
+    #[arg(long)]
+    pub discard_worktree: bool,
     #[arg(long)]
     pub force: bool,
     #[arg(long)]
@@ -123,6 +126,8 @@ pub struct CloseReceipt {
     pub meta: LaneMeta,
     pub head_sha: String,
     pub tree_sha: String,
+    #[serde(default)]
+    pub dirty: bool,
     #[serde(flatten)]
     pub mass: DiffMass,
     pub hygiene_ok: bool,
@@ -156,6 +161,42 @@ pub fn is_doc_path(path: &str) -> bool {
             .any(|p| lc.starts_with(p))
 }
 
+fn allocate_worktree_dir(
+    state: &Path,
+    root: &Path,
+    repo_name: &str,
+    rkey: &str,
+    lane: &str,
+) -> Result<PathBuf, String> {
+    let root_s = root.display().to_string();
+    let short_parent = state.join("worktrees").join(repo_name);
+    let marker = short_parent.join(".gp-repo");
+    let short_lane = short_parent.join(lane);
+
+    let owned_by_other = if marker.is_file() {
+        fs::read_to_string(&marker).map_or(true, |s| s.trim() != root_s)
+    } else if short_lane.join(".git").exists() {
+        repo_root(&short_lane).ok().as_deref() != Some(root)
+    } else if short_parent.is_dir() {
+        subdirs(&short_parent)
+            .ok()
+            .into_iter()
+            .flatten()
+            .any(|d| d.join(".git").exists() && repo_root(&d).ok().as_deref() != Some(root))
+    } else {
+        false
+    };
+
+    let parent = if owned_by_other {
+        state.join("worktrees").join(rkey)
+    } else {
+        short_parent
+    };
+    fs::create_dir_all(&parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    atomic_write(&parent.join(".gp-repo"), format!("{root_s}\n").as_bytes())?;
+    Ok(parent.join(lane))
+}
+
 pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> {
     validate_ident(&opts.lane, "lane")?;
     let root = repo_root(&opts.repo)?;
@@ -169,15 +210,16 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
             .into();
         (root.clone(), opts.branch.clone().unwrap_or(cur))
     } else {
-        let wt = state.join("worktrees").join(&repo_name).join(&opts.lane);
+        let wt = allocate_worktree_dir(&state, &root, &repo_name, &rkey, &opts.lane)?;
         let br = opts
             .branch
             .clone()
             .unwrap_or_else(|| format!("gp/{}", opts.lane));
-        if !wt.join(".git").exists() {
-            if let Some(p) = wt.parent() {
-                fs::create_dir_all(p).map_err(|e| format!("mkdir: {e}"))?;
+        if wt.join(".git").exists() {
+            if repo_root(&wt)? != root {
+                return Err(format!("worktree {} belongs to another repo", wt.display()));
             }
+        } else {
             let wt_s = wt.display().to_string();
             let exists = git_ok(
                 &root,
@@ -219,16 +261,18 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
     )?;
     let bpath = ldir.join("BUNDLE.md");
     let argv = if let Some(h) = opts.harness {
-        let plan = prepare_imbue(
-            gp_home,
-            h,
-            &resolved,
-            &wt,
-            &opts.wf,
-            opts.goal.as_deref(),
-            Some(&bpath),
-        )?;
-        Some(plan.argv)
+        Some(
+            prepare_imbue(
+                gp_home,
+                h,
+                &resolved,
+                &wt,
+                &opts.wf,
+                opts.goal.as_deref(),
+                Some(&bpath),
+            )?
+            .argv,
+        )
     } else {
         atomic_write(&bpath, compile_bundle(gp_home, &resolved.1)?.as_bytes())?;
         None
@@ -339,6 +383,44 @@ pub fn list_board(repo_filter: Option<&Path>, all: bool) -> Result<Vec<BoardRow>
     Ok(rows)
 }
 
+fn run_gate(cmd: &str, wt: &Path) -> (String, Option<i32>) {
+    match Command::new("sh")
+        .args(["-c", cmd])
+        .current_dir(wt)
+        .status()
+    {
+        Ok(st) if st.success() => ("passed".into(), Some(0)),
+        Ok(st) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(sig) = st.signal() {
+                    return ("failed".into(), Some(128 + sig));
+                }
+            }
+            let code = st.code().unwrap_or(1);
+            let label = if matches!(code, 126 | 127) {
+                "unavailable"
+            } else {
+                "failed"
+            };
+            (label.into(), Some(code))
+        }
+        Err(_) => ("unavailable".into(), None),
+    }
+}
+
+fn is_merged_into(root: &Path, target: &str, head_sha: &str) -> bool {
+    if git_ok(root, &["merge-base", "--is-ancestor", head_sha, target]) {
+        return true;
+    }
+    let Ok(target_tree) = git(root, &["rev-parse", &format!("{target}^{{tree}}")]) else {
+        return false;
+    };
+    git(root, &["merge-tree", "--write-tree", target, head_sha])
+        .is_ok_and(|merged_tree| merged_tree.trim() == target_tree.trim())
+}
+
 pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     validate_ident(&opts.lane, "lane")?;
     let root = repo_root(&opts.repo)?;
@@ -348,29 +430,31 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
         .join(&opts.lane);
     let lfile = ldir.join("lane.json");
     let mut rec: LaneRecord = read_json(&lfile)?;
+    if rec.status == "closed" && !opts.force {
+        return Err(format!(
+            "lane '{}' is already closed; pass --force to re-close",
+            opts.lane
+        ));
+    }
     let wt = PathBuf::from(&rec.worktree);
     if !wt.is_dir() {
         return Err(format!("lane worktree missing: {}", wt.display()));
     }
 
     let head_sha = git(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
-    let tree_sha = git(&wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string();
+    let status = git_status_z(&wt)?;
+    let is_dirty = !status.dirty_non_ignored.is_empty();
     let hyg = run_hygiene(&wt, Some(&rec.meta.base_sha), false)?;
     let (gate_status, gate_exit) = match opts.gate.as_deref() {
         None => ("skipped".to_string(), None),
-        Some(cmd) => match Command::new("sh")
-            .args(["-c", cmd])
-            .current_dir(&wt)
-            .status()
-        {
-            Ok(st) if st.success() => ("passed".to_string(), Some(0)),
-            Ok(st) => ("failed".to_string(), Some(st.code().unwrap_or(1))),
-            Err(_) => ("unavailable".to_string(), None),
-        },
+        Some(cmd) => run_gate(cmd, &wt),
     };
 
+    let mut blockers = Vec::new();
     if !opts.force {
-        let mut blockers = Vec::new();
+        if is_dirty {
+            blockers.push("uncommitted changes in worktree; commit or clean before closing".into());
+        }
         if !hyg.ok {
             blockers.push(format!("hygiene failed ({})", hyg.findings.join("; ")));
         }
@@ -384,7 +468,7 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
             .and_then(find_tube)
             .is_some_and(|t| t.read_only_code)
         {
-            let touched = diff_paths(&wt, &rec.meta.base_sha)?;
+            let touched = diff_changed_paths(&wt, &rec.meta.base_sha)?;
             let bad: Vec<_> = touched.into_iter().filter(|p| !is_doc_path(p)).collect();
             if !bad.is_empty() {
                 blockers.push(format!(
@@ -393,27 +477,54 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
                 ));
             }
         }
-        if opts.remove_worktree && !rec.in_place {
-            if !git(&wt, &["status", "--porcelain"])?.trim().is_empty() {
-                blockers.push(format!("dirty worktree {}", wt.display()));
-            }
-            let on_main = git_ok(
-                &root,
-                &["show-ref", "--verify", "--quiet", "refs/heads/main"],
-            ) && git_ok(&root, &["merge-base", "--is-ancestor", &head_sha, "main"]);
-            let merged = head_sha == rec.meta.base_sha
-                || git_ok(&root, &["merge-base", "--is-ancestor", &head_sha, "HEAD"])
-                || on_main;
-            if !merged {
-                blockers.push(format!("unmerged commit {}", short_sha(&head_sha)));
-            }
-        }
-        if !blockers.is_empty() {
-            return Err(format!(
-                "exit lock refused close ({}); pass --force to override",
-                blockers.join("; ")
+    }
+
+    if opts.remove_worktree && !rec.in_place && !opts.discard_worktree {
+        if is_dirty {
+            blockers.push(format!(
+                "dirty worktree {}; pass --discard-worktree to drop",
+                wt.display()
             ));
         }
+        if !status.ignored.is_empty() {
+            blockers.push(format!(
+                "gitignored files in worktree ({}); move them or pass --discard-worktree",
+                status.ignored.join(", ")
+            ));
+        }
+        let has_main = git_ok(
+            &root,
+            &["show-ref", "--verify", "--quiet", "refs/heads/main"],
+        );
+        let merged = head_sha == rec.meta.base_sha
+            || is_merged_into(&root, "HEAD", &head_sha)
+            || (has_main && is_merged_into(&root, "main", &head_sha));
+        if !merged {
+            blockers.push(format!(
+                "unmerged commit {}; merge or pass --discard-worktree",
+                short_sha(&head_sha)
+            ));
+        }
+    }
+
+    if !blockers.is_empty() {
+        return Err(format!("exit lock refused close ({})", blockers.join("; ")));
+    }
+
+    let tree_sha = if is_dirty {
+        write_working_tree(&wt)?
+    } else {
+        git(&wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string()
+    };
+
+    if opts.remove_worktree && !rec.in_place {
+        let wt_s = wt.display().to_string();
+        let rm: &[&str] = if opts.discard_worktree {
+            &["worktree", "remove", "--force", &wt_s]
+        } else {
+            &["worktree", "remove", &wt_s]
+        };
+        git(&root, rm)?;
     }
 
     let closed_at = utc_now_iso();
@@ -421,6 +532,7 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
         meta: rec.meta.clone(),
         head_sha,
         tree_sha,
+        dirty: is_dirty,
         mass: hyg.mass,
         hygiene_ok: hyg.ok,
         hygiene_findings: hyg.findings,
@@ -433,16 +545,6 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     rec.status = "closed".into();
     rec.closed_at = Some(closed_at);
     write_json(&lfile, &rec)?;
-
-    if opts.remove_worktree && !rec.in_place {
-        let wt_s = wt.display().to_string();
-        let rm: &[&str] = if opts.force {
-            &["worktree", "remove", "--force", &wt_s]
-        } else {
-            &["worktree", "remove", &wt_s]
-        };
-        git(&root, rm)?;
-    }
     Ok(receipt)
 }
 

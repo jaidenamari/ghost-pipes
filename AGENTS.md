@@ -26,5 +26,5 @@ Vendor-agnostic arcane workflow shelf and deterministic `gp` switchboard & CLI i
 - **One clean tree (`ΔConcepts <= 0`)**: Extend existing modules instead of spawning parallel files. Keep `crates/gp` compact and test-to-source byte ratio `<= 0.55:1`.
 - **Promise-based tests**: Every test guards a named contract against a plausible breaking edit; no happy-path padding or mock theater.
 - **Rust craft**: Forbid `unsafe`, zero `unwrap()`/`expect()` in library/CLI error paths, clean `fmt` + `clippy -D warnings`.
-- **Hygiene**: `CLAUDE.md` stays `@AGENTS.md`; zero bare `TODO`/`FIXME`, changelog comments, sleep-polls, scratch files, private names, or `Co-Authored-By` trailers.
+- **Hygiene**: `CLAUDE.md` stays `@AGENTS.md`; zero bare `TODO`/`FIXME`, scratch files, private names, or `Co-Authored-By` trailers. Keep state-frame comments per `baseline/WORKER.md`.
 - **Local git only**: Never push without explicit instruction; keep repo-local author configured.

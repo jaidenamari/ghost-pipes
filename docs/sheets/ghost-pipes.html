@@ -328,7 +328,7 @@
           <div class="bay">
             <div class="k"><span>PRECEDENCE</span><span>AUTO</span></div>
             <div class="cmd">recommended_tube</div>
-            <div class="p">mig &gt; core &gt; ui &gt; surg</div>
+            <div class="p">core &gt; mig &gt; ui &gt; surg</div>
           </div>
         </div>
       </section>
@@ -433,7 +433,7 @@
         <div class="bay">
           <div class="k"><span>TUBE 03 // VISUAL</span><span class="tag-a">HEADLESS</span></div>
           <div class="serif">ui</div>
-          <div class="cmd">skills: [ui-validate] + floors</div>
+          <div class="cmd">skills: [ui-validate, root-and-branch]</div>
           <div class="p">intake -&gt; mock -&gt; human-gate -&gt; oracle -&gt; build -&gt; verify</div>
         </div>
         <div class="bay fill">
@@ -503,7 +503,7 @@
           <div class="bay">
             <div class="k"><span>HYGIENE</span><span>&lt;100ms</span></div>
             <div class="cmd">gp hygiene</div>
-            <div class="p">TODO, narration, sleep, mass</div>
+            <div class="p">base, CLAUDE.md, TODO, scratch</div>
           </div>
           <div class="bay">
             <div class="k"><span>TIER-0 GUARD</span><span>DIFF</span></div>
@@ -518,7 +518,7 @@
           <div class="bay">
             <div class="k"><span>WORKTREE</span><span>SAFE RM</span></div>
             <div class="cmd">--remove-worktree</div>
-            <div class="p">clean + ancestor of main/HEAD</div>
+            <div class="p">clean, no ignored, merged</div>
           </div>
         </div>
       </section>
@@ -575,12 +575,12 @@
     <section>
       <h2>Exit Lock Rules <small>gp close</small></h2>
       <ul class="rows">
-        <li class="b"><i>1</i><b>Hygiene</b><em>hygiene_ok == true</em></li>
-        <li class="b"><i>2</i><b>Gate</b><em>passed (if --gate)</em></li>
-        <li class="b"><i>3</i><b>Read-Only</b><em>docs only on 00/01</em></li>
-        <li class="b"><i>4</i><b>Worktree</b><em>clean &amp; merged</em></li>
-        <li class="b"><i>5</i><b>Stamp</b><em>HEAD^{tree} in receipt</em></li>
-        <li><i class="kept">!</i><b>Override</b><em>explicit --force</em></li>
+        <li class="b"><i>1</i><b>Clean Tree</b><em>HEAD^{tree} == tested</em></li>
+        <li class="b"><i>2</i><b>Hygiene</b><em>hygiene_ok == true</em></li>
+        <li class="b"><i>3</i><b>Gate</b><em>passed (if --gate)</em></li>
+        <li class="b"><i>4</i><b>Read-Only</b><em>docs only on 00/01</em></li>
+        <li class="b"><i>5</i><b>Remove</b><em>clean + no ignored + merged</em></li>
+        <li><i class="kept">!</i><b>Override</b><em>--force / --discard-worktree</em></li>
       </ul>
     </section>
 
@@ -597,10 +597,10 @@
     <section>
       <h2>Hygiene Checks <small>hygiene.rs</small></h2>
       <ul class="rows">
+        <li><i>B</i><b>Base Rev</b><em>verifies rev^{commit}</em></li>
         <li><i>C</i><b>Contract</b><em>CLAUDE.md == @AGENTS.md</em></li>
-        <li><i>T</i><b>Debt</b><em>bare TODO/FIXME</em></li>
-        <li><i>N</i><b>Narration</b><em>6 changelog phrases</em></li>
-        <li><i>S</i><b>Tests</b><em>sleep / waitForTimeout</em></li>
+        <li><i>T</i><b>Debt</b><em>bare TODO/FIXME (NUL-safe)</em></li>
+        <li><i>S</i><b>Scratch</b><em>*.bak|orig|tmp (staged+new)</em></li>
         <li><i>M</i><b>Mass</b><em>test &gt; 40 &amp; &gt; 3x src</em></li>
       </ul>
     </section>

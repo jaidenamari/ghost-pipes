@@ -1,6 +1,6 @@
 # Ghost Pipes (`gp`)
 
-Ghost Pipes is a vendor- and harness-agnostic workflow shelf paired with a single-binary Rust CLI (`gp`) for deterministic control tubes, role-scoped worker imbuing, worktree lane tracking, and an unforgeable Exit Lock.
+Ghost Pipes is a vendor- and harness-agnostic workflow shelf paired with a single-binary Rust CLI (`gp`) for deterministic control tubes, role-scoped worker imbuing, collision-safe worktree lanes, and an unforgeable Exit Lock.
 
 ## Architecture
 
@@ -15,11 +15,11 @@ Source sheet: [docs/sheets/ghost-pipes.html](docs/sheets/ghost-pipes.html).
 | `00` | `design` | Tier-0 Read-Only | `write-plans` | `intake -> design -> human-gate -> spec` |
 | `01` | `discovery` | Tier-0 Read-Only | `write-plans` | `intake -> scout -> verify -> report` |
 | `02` | `surgical` | Tier-1 Fast Loop | `root-and-branch` (+ floors) | `intake -> oracle -> build -> verify` |
-| `03` | `ui` | Visual Fidelity | `ui-validate` (+ floors) | `intake -> mock -> human-gate -> oracle -> build -> verify` |
+| `03` | `ui` | Visual Fidelity | `ui-validate, root-and-branch` (+ floors) | `intake -> mock -> human-gate -> oracle -> build -> verify` |
 | `04` | `core` | Property & Falsifier Swarms | `write-plans, proptest-praxis, mutation-challenger, root-and-branch` (+ floors) | `intake -> spec -> oracle -> build -> verify -> critic` |
 | `05` | `migration` | Schema & Round-Trip | `real-boundary, root-and-branch` (+ floors) | `intake -> generate -> apply -> roundtrip -> sync` |
 
-On `--tube core`, pass `--role <author|oracle|builder|critic>` (`spec` aliases `author`) to keep disjoint worker contexts lean (`author` -> `write-plans`; `oracle` -> `proptest-praxis`; `builder` -> `proptest-praxis,root-and-branch` + floors; `critic` -> `mutation-challenger` + floors).
+`recommended_tube` uses monotonic precedence **`core > migration > ui > surgical`**, so adding a riskier path never drops skills. On `--tube core`, pass `--role <author|oracle|builder|critic>` (`spec` aliases `author`) to keep disjoint worker contexts lean.
 
 ## Quick Start
 
@@ -38,24 +38,27 @@ gp workflows --tube core --role critic --for deploy/api.service --json
 gp imbue --harness claude --tube core --role builder --for crates/gp/src/main.rs --print-argv
 gp imbue --harness omp --tube surgical --task "Close framing edge cases"
 
-# Switchboard lifecycle with stage stamps and Exit Lock
+# Switchboard lifecycle (also works from inside the lane worktree)
 gp open fix-parser --tube surgical --harness claude --goal "Close framing edge cases"
 gp stage fix-parser build --role builder --note "parser hardened"
 gp board --all
 gp close fix-parser --gate "cargo test" --remove-worktree
 
-# Fast mechanical diff hygiene (<100ms)
+# Fast deterministic diff hygiene
 gp hygiene --base HEAD~1 --strict-mass
 ```
 
 ## Exit Lock (`gp close`)
 
-`gp close` stamps `HEAD^{tree}` (`tree_sha`) and 4-state `gate_status` (`passed | failed | skipped | unavailable`) into `receipt.json`. Unless `--force` is passed, it refuses to close if:
+`gp close` stamps `tree_sha` (`HEAD^{tree}` on a clean tree) and 4-state `gate_status` (`passed | failed | skipped | unavailable`) into `receipt.json`. Unless `--force` is passed, it refuses to close if:
 
-1. `gp hygiene` fails (contract drift, bare `TODO`/`FIXME`, changelog narration comments, test sleep-polls, scratch files),
-2. `--gate` was supplied and `gate_status != "passed"`,
-3. A Tier-0 read-only tube (`design` or `discovery`) modified any non-doc file outside `*.md|html|png|svg`, `docs/**`, `specs/**`, `notes/**`, `research/**`, or
-4. `--remove-worktree` is passed on a dirty or unmerged worktree.
+1. The worktree has uncommitted changes (commit first so `tree_sha` matches what the gate checked; under `--force`, stamps the working tree and sets `dirty: true`),
+2. `gp hygiene` fails (invalid `--base`, missing/mismatched `CLAUDE.md`, bare `TODO`/`FIXME` without `#<digits>`, scratch files `*.bak|*.orig|*.tmp`, or `--strict-mass`),
+3. `--gate` was supplied and `gate_status != "passed"` (signal kills record `128 + signal`; `126`/`127` or spawn errors record `"unavailable"`),
+4. A Tier-0 read-only tube (`design` or `discovery`) touched, renamed, or created any non-doc file outside `*.md|html|png|svg`, `docs/**`, `specs/**`, `notes/**`, `research/**`, or
+5. The lane is already closed.
+
+`--remove-worktree` removes the worktree *before* writing `receipt.json` and only when the worktree has zero uncommitted changes, zero gitignored files (preserving `.env`, `notes/`), and commits are merged (ancestor or squash/rebase tree-equivalent). Pass `--discard-worktree` to explicitly override destructive removal.
 
 ## Asset Resolution
 

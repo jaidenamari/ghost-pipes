@@ -22,15 +22,15 @@ const SKILL_GUIDE: &str = "\
 - `design`     (00 Tier-0 Read-Only)   write-plans | intake -> design -> human-gate -> spec
 - `discovery`  (01 Tier-0 Read-Only)   write-plans | intake -> scout -> verify -> report
 - `surgical`   (02 Tier-1 Fast Loop)   root-and-branch (+floors) | intake -> oracle -> build -> verify
-- `ui`         (03 Visual Fidelity)    ui-validate (+floors) | intake -> mock -> human-gate -> oracle -> build -> verify
+- `ui`         (03 Visual Fidelity)    ui-validate,root-and-branch (+floors) | intake -> mock -> human-gate -> oracle -> build -> verify
 - `core`       (04 Property/Falsifier) write-plans,proptest-praxis,mutation-challenger,root-and-branch (+floors)
                                        roles (--role): author/spec | oracle | builder | critic
 - `migration`  (05 Schema Round-Trip)  real-boundary,root-and-branch (+floors) | intake -> generate -> apply -> roundtrip -> sync
 
-## Monotonic Path-Floor Rules (override with --exact)
-- Migration (`migrations/`, `*.sql`, `prisma/schema.*`, `*migration*`) -> `real-boundary` (tube: `migration`)
-- UI (`*.html|css|scss|tsx|jsx`, `*/page|site|theme/*`) -> `ui-validate` (tube: `ui`)
-- Boundary (`*.service`, `*cloud-init*`, `deploy/*`, `*Dockerfile*`, `*compose*.y[a]ml`, `*pty*`) -> `real-boundary`
+## Monotonic Path-Floor Rules (override with --exact; tube precedence: core > migration > ui > surgical)
+- Migration (`migrations/`, `*.sql`, `prisma/schema.*`, `*migration*`) -> `real-boundary`
+- UI (`*.html|css|scss|tsx|jsx`, `page|site|theme`) -> `ui-validate`
+- Boundary (`*.service`, `*cloud-init*`, `deploy`, `*Dockerfile*`, `*compose*.y[a]ml`, `pty` token) -> `real-boundary`
 
 ## Commands
 - `gp workflows [--tube <t>] [--role <r>] [--for <path>...] [--diff <rev>] [--exact] [--json]`
@@ -41,10 +41,12 @@ const SKILL_GUIDE: &str = "\
   `        [--for <path>...] [--harness <h>] [--goal <text>] [--in-place] [--exact] [--json]`
 - `gp stage <lane> <stage> [--repo <dir>] [--role <r>] [--note <text>] [--json]`
 - `gp board [--repo <dir>] [--all] [--json]`
-- `gp close <lane> [--repo <dir>] [--gate <cmd>] [--remove-worktree] [--force] [--json]`
-  Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`) and refuses
-  unhealthy diffs, failed gates, read-only code edits, or dirty/unmerged worktrees unless `--force`.
+- `gp close <lane> [--repo <dir>] [--gate <cmd>] [--remove-worktree] [--discard-worktree] [--force] [--json]`
+  Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`).
+  Refuses uncommitted edits, unhealthy diffs, failed gates, read-only code edits, or re-closing (`--force` overrides).
+  `--remove-worktree` refuses dirty, gitignored, or unmerged worktrees (`--discard-worktree` overrides).
 - `gp hygiene [--repo <dir>] [--base <rev>] [--strict-mass] [--json]`
+  Checks valid `--base`, `CLAUDE.md == @AGENTS.md`, bare TODO/FIXME, scratch files, and `test:src` diff mass.
 ";
 
 #[derive(Debug, Parser)]

@@ -5,7 +5,7 @@ use std::process::Command;
 use clap::{ArgAction, Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use crate::{atomic_write, fnv1a_hex8, git, gp_state_dir, has_ext};
+use crate::{absolutize, atomic_write, diff_changed_paths, fnv1a_hex8, gp_state_dir, has_ext};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,7 +108,7 @@ pub const TUBES: &[TubeSpec] = &[
         "ui",
         "Visual Fidelity",
         false,
-        "ui-validate",
+        "ui-validate,root-and-branch",
         "intake->mock->human-gate->oracle->build->verify",
     ),
     t(
@@ -203,13 +203,7 @@ pub fn parse_workflow_csv(inputs: &[String]) -> Vec<String> {
 }
 
 pub fn diff_paths(repo: &Path, rev: &str) -> Result<Vec<String>, String> {
-    let raw = git(repo, &["diff", "--name-only", rev])?;
-    Ok(raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(Into::into)
-        .collect())
+    diff_changed_paths(repo, rev)
 }
 
 #[must_use]
@@ -218,18 +212,17 @@ pub fn is_ui_path(path: &str) -> bool {
     if has_ext(&norm, &["html", "css", "scss", "tsx", "jsx"]) {
         return true;
     }
-    let lc = norm.to_ascii_lowercase();
-    let mut parts = lc.split('/').rev();
-    parts.next();
-    parts.any(|d| matches!(d, "page" | "site" | "theme"))
+    norm.to_ascii_lowercase()
+        .split('/')
+        .any(|d| matches!(d, "page" | "site" | "theme"))
 }
 
 #[must_use]
 pub fn is_migration_path(path: &str) -> bool {
     let lc = path.replace('\\', "/").to_ascii_lowercase();
     let file = lc.rsplit('/').next().unwrap_or(&lc);
-    lc.starts_with("migrations/")
-        || lc.contains("/migrations/")
+    lc.split('/')
+        .any(|s| matches!(s, "migrations" | "migration"))
         || has_ext(file, &["sql"])
         || lc.contains("prisma/schema.")
         || lc.contains("migration")
@@ -240,13 +233,15 @@ pub fn is_boundary_path(path: &str) -> bool {
     let lc = path.replace('\\', "/").to_ascii_lowercase();
     let file = lc.rsplit('/').next().unwrap_or(&lc);
     let compose = file.contains("compose") && has_ext(file, &["yml", "yaml"]);
+    let pty_tok = lc.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+        tok == "pty" || tok.starts_with("pty") || (tok.ends_with("pty") && !tok.ends_with("empty"))
+    });
     has_ext(file, &["service"])
         || lc.contains("cloud-init")
-        || lc.starts_with("deploy/")
-        || lc.contains("/deploy/")
+        || lc.split('/').any(|s| s == "deploy")
         || lc.contains("dockerfile")
         || compose
-        || lc.replace("empty", "").contains("pty")
+        || pty_tok
 }
 
 #[must_use]
@@ -266,9 +261,6 @@ pub fn path_floors(paths: &[String]) -> Vec<String> {
 
 #[must_use]
 pub fn recommended_tube(paths: &[String]) -> &'static str {
-    if paths.iter().any(|p| is_migration_path(p)) {
-        return "migration";
-    }
     let is_core = |p: &str| {
         is_boundary_path(p)
             || p.replace('\\', "/")
@@ -283,6 +275,9 @@ pub fn recommended_tube(paths: &[String]) -> &'static str {
     };
     if paths.iter().any(|p| is_core(p)) {
         return "core";
+    }
+    if paths.iter().any(|p| is_migration_path(p)) {
+        return "migration";
     }
     if paths.iter().any(|p| is_ui_path(p)) {
         return "ui";
@@ -410,6 +405,13 @@ pub fn compile_bundle(gp_home: &Path, workflows: &[String]) -> Result<String, St
     Ok(format!("{}\n", parts.join("\n\n---\n\n")))
 }
 
+fn push_positional(v: &mut Vec<String>, text: &str) {
+    if text.starts_with('-') {
+        v.push("--".into());
+    }
+    v.push(text.into());
+}
+
 pub fn prepare_imbue(
     gp_home: &Path,
     harness: Harness,
@@ -419,10 +421,12 @@ pub fn prepare_imbue(
     task: Option<&str>,
     bundle_out: Option<&Path>,
 ) -> Result<ImbuePlan, String> {
+    let gp_home = absolutize(gp_home)?;
+    let cwd = absolutize(cwd)?;
     let (tube, workflows) = (&resolved.0, &resolved.1);
-    let bundle = compile_bundle(gp_home, workflows)?;
+    let bundle = compile_bundle(&gp_home, workflows)?;
     let bundle_path = if let Some(p) = bundle_out {
-        p.to_path_buf()
+        absolutize(p)?
     } else {
         let key = format!("{}::{}", gp_home.display(), workflows.join(","));
         gp_state_dir()?
@@ -459,7 +463,7 @@ pub fn prepare_imbue(
                 add(&["--thinking", x]);
             }
             if let Some(t) = task {
-                v.push(t.into());
+                push_positional(&mut v, t);
             }
         }
         Harness::Claude => {
@@ -478,7 +482,7 @@ pub fn prepare_imbue(
                 add(&["--effort", x]);
             }
             if let Some(t) = task {
-                v.push(t.into());
+                push_positional(&mut v, t);
             }
         }
         Harness::Agy => {
@@ -496,11 +500,14 @@ pub fn prepare_imbue(
             if let Some(x) = m {
                 add(&["-m", x]);
             }
-            v.push(inline());
+            if let Some(x) = e {
+                add(&["-c", &format!("model_reasoning_effort=\"{x}\"")]);
+            }
+            push_positional(&mut v, &inline());
         }
     }
     Ok(ImbuePlan {
-        cwd: cwd.to_path_buf(),
+        cwd,
         harness,
         tube: tube.clone(),
         role: wf_opts.role,

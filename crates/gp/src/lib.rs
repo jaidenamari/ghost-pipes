@@ -9,32 +9,50 @@ use std::{env, fs};
 
 use serde::Serialize;
 
+#[derive(Debug, Clone, Default)]
+pub struct WorktreeStatus {
+    pub dirty_non_ignored: Vec<String>,
+    pub untracked: Vec<String>,
+    pub ignored: Vec<String>,
+}
+
+pub fn absolutize(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("cwd: {e}"))?
+            .join(path)
+    };
+    Ok(fs::canonicalize(&abs).unwrap_or(abs))
+}
+
 #[must_use]
 pub fn resolve_gp_home() -> PathBuf {
     if let Ok(v) = env::var("GP_HOME")
         && !v.trim().is_empty()
     {
-        return PathBuf::from(v);
+        return absolutize(Path::new(&v)).unwrap_or_else(|_| PathBuf::from(v));
     }
     if let Some(h) = env::var_os("HOME").map(PathBuf::from) {
         let shared = h.join(".local/share/ghost-pipes");
         if shared.join("baseline/WORKER.md").is_file() {
-            return shared;
+            return fs::canonicalize(&shared).unwrap_or(shared);
         }
     }
     let m = Path::new(env!("CARGO_MANIFEST_DIR"));
-    m.parent().and_then(Path::parent).unwrap_or(m).to_path_buf()
+    let fallback = m.parent().and_then(Path::parent).unwrap_or(m).to_path_buf();
+    fs::canonicalize(&fallback).unwrap_or(fallback)
 }
 
 pub fn gp_state_dir() -> Result<PathBuf, String> {
     if let Ok(v) = env::var("GP_STATE_DIR")
         && !v.trim().is_empty()
     {
-        return Ok(PathBuf::from(v));
+        return absolutize(Path::new(&v));
     }
-    env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".gp"))
-        .ok_or_else(|| "cannot resolve HOME for ~/.gp".into())
+    let home = env::var_os("HOME").ok_or_else(|| "cannot resolve HOME for ~/.gp".to_string())?;
+    absolutize(&PathBuf::from(home).join(".gp"))
 }
 
 #[must_use]
@@ -92,14 +110,19 @@ pub fn utc_now_iso() -> String {
     format!("{yr:04}-{mon:02}-{day:02}T{hr:02}:{mn:02}:{sc:02}Z")
 }
 
-pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output();
     let out = out.map_err(|e| format!("git {}: {e}", args.join(" ")))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("git {} failed: {}", args.join(" "), err.trim()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
+}
+
+pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let bytes = git_bytes(dir, args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[must_use]
@@ -108,9 +131,28 @@ pub fn git_ok(dir: &Path, args: &[&str]) -> bool {
     out.is_ok_and(|o| o.status.success())
 }
 
+pub fn verify_commit(dir: &Path, rev: &str) -> Result<String, String> {
+    let spec = format!("{rev}^{{commit}}");
+    Ok(git(dir, &["rev-parse", "--verify", &spec])?
+        .trim()
+        .to_string())
+}
+
 pub fn repo_root(dir: &Path) -> Result<PathBuf, String> {
-    let raw = git(dir, &["rev-parse", "--show-toplevel"])?;
-    fs::canonicalize(raw.trim()).map_err(|e| format!("canonicalize {}: {e}", raw.trim()))
+    let common_raw = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = fs::canonicalize(common_raw.trim())
+        .map_err(|e| format!("canonicalize {}: {e}", common_raw.trim()))?;
+    if common.file_name().and_then(|s| s.to_str()) == Some(".git")
+        && let Some(parent) = common.parent()
+    {
+        return fs::canonicalize(parent)
+            .map_err(|e| format!("canonicalize {}: {e}", parent.display()));
+    }
+    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+    fs::canonicalize(top.trim()).map_err(|e| format!("canonicalize {}: {e}", top.trim()))
 }
 
 #[must_use]
@@ -118,4 +160,91 @@ pub fn repo_key(root: &Path) -> (String, String) {
     let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
     let hash = fnv1a_hex8(&root.to_string_lossy());
     (name.into(), format!("{name}--{hash}"))
+}
+
+pub fn git_status_z(dir: &Path) -> Result<WorktreeStatus, String> {
+    let raw = git_bytes(
+        dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    )?;
+    let mut st = WorktreeStatus::default();
+    let mut entries = raw.split(|&b| b == 0);
+    while let Some(rec) = entries.next() {
+        if rec.len() < 4 {
+            continue;
+        }
+        let xy = &rec[..2];
+        let path = String::from_utf8_lossy(&rec[3..]).into_owned();
+        let renamed = matches!(xy[0], b'R' | b'C') || matches!(xy[1], b'R' | b'C');
+        let orig = if renamed {
+            entries
+                .next()
+                .filter(|b| !b.is_empty())
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+        } else {
+            None
+        };
+        if xy == b"!!" {
+            st.ignored.push(path);
+        } else if xy == b"??" {
+            st.untracked.push(path.clone());
+            st.dirty_non_ignored.push(path);
+        } else {
+            st.dirty_non_ignored.push(path);
+            if let Some(old) = orig {
+                st.dirty_non_ignored.push(old);
+            }
+        }
+    }
+    Ok(st)
+}
+
+pub fn diff_changed_paths(dir: &Path, base: &str) -> Result<Vec<String>, String> {
+    let rev = verify_commit(dir, base)?;
+    let raw = git_bytes(dir, &["diff", "--name-only", "--no-renames", "-z", &rev])?;
+    let mut out = Vec::new();
+    for part in raw.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+        let p = String::from_utf8_lossy(part).into_owned();
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    for p in git_status_z(dir)?.untracked {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+pub fn write_working_tree(dir: &Path) -> Result<String, String> {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let idx = env::temp_dir().join(format!("gp-idx-{}-{ns}", std::process::id()));
+    let run_idx = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_INDEX_FILE", &idx)
+            .args(args)
+            .output()
+            .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("git {} failed: {}", args.join(" "), err.trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let res = run_idx(&["read-tree", "HEAD"])
+        .and_then(|_| run_idx(&["add", "-A"]))
+        .and_then(|_| run_idx(&["write-tree"]));
+    let _ = fs::remove_file(&idx);
+    res.map(|s| s.trim().to_string())
 }
