@@ -518,7 +518,7 @@
           <div class="bay">
             <div class="k"><span>WORKTREE</span><span>SAFE RM</span></div>
             <div class="cmd">--remove-worktree</div>
-            <div class="p">clean, no ignored, merged</div>
+            <div class="p">moves to ~/.gp/trash/</div>
           </div>
         </div>
       </section>
@@ -575,11 +575,11 @@
     <section>
       <h2>Exit Lock Rules <small>gp close</small></h2>
       <ul class="rows">
-        <li class="b"><i>1</i><b>Clean Tree</b><em>HEAD^{tree} == tested</em></li>
+        <li class="b"><i>1</i><b>Post-Gate</b><em>HEAD^{tree} == tested</em></li>
         <li class="b"><i>2</i><b>Hygiene</b><em>hygiene_ok == true</em></li>
         <li class="b"><i>3</i><b>Gate</b><em>passed (if --gate)</em></li>
         <li class="b"><i>4</i><b>Read-Only</b><em>docs only on 00/01</em></li>
-        <li class="b"><i>5</i><b>Remove</b><em>clean + no ignored + merged</em></li>
+        <li class="b"><i>5</i><b>Trash Rm</b><em>clean + safe cache + merged</em></li>
         <li><i class="kept">!</i><b>Override</b><em>--force / --discard-worktree</em></li>
       </ul>
     </section>
@@ -591,6 +591,7 @@
         <li class="a"><i>B</i><b>BUNDLE.md</b><em>abs ref paths</em></li>
         <li class="b"><i>R</i><b>receipt.json</b><em>tree_sha + diff mass</em></li>
         <li><i>W</i><b>worktrees/</b><em>gp/&lt;lane&gt; branch</em></li>
+        <li><i>T</i><b>trash/</b><em>gp trash [list|empty]</em></li>
       </ul>
     </section>
 

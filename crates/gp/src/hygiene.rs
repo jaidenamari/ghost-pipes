@@ -3,7 +3,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{diff_changed_paths, git, git_status_z, has_ext, repo_root, verify_commit};
+use crate::{
+    checkout_root, diff_changed_paths, git, git_bytes, git_status_z, has_ext, verify_commit,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiffMass {
@@ -29,6 +31,14 @@ pub struct HygieneReport {
 #[must_use]
 pub fn is_test_path(path: &str) -> bool {
     let lc = path.replace('\\', "/").to_ascii_lowercase();
+    if has_ext(
+        &lc,
+        &[
+            "md", "markdown", "txt", "rst", "adoc", "html", "png", "svg", "pdf",
+        ],
+    ) {
+        return false;
+    }
     let mut parts = lc.split('/').rev();
     let file = parts.next().unwrap_or("");
     if parts.any(|d| {
@@ -52,6 +62,15 @@ fn is_doc_exempt(path: &str) -> bool {
     has_ext(path, &["md", "mdx", "txt", "lock"])
 }
 
+fn supports_dash_comment(path: &str) -> bool {
+    has_ext(
+        path,
+        &[
+            "sql", "lua", "hs", "lhs", "elm", "ada", "adb", "ads", "vhd", "vhdl",
+        ],
+    )
+}
+
 fn resolve_base(repo: &Path, base: Option<&str>) -> Result<Option<String>, String> {
     if let Some(b) = base {
         return verify_commit(repo, b).map(|_| Some(b.to_string()));
@@ -65,27 +84,50 @@ pub fn compute_numstat(repo: &Path, base: Option<&str>) -> DiffMass {
     let Ok(Some(rev)) = resolve_base(repo, base) else {
         return mass;
     };
-    let Ok(out) = git(
+    let Ok(raw) = git_bytes(
         repo,
         &[
             "-c",
             "core.quotepath=false",
             "diff",
-            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--numstat",
+            "-z",
             &rev,
         ],
     ) else {
         return mass;
     };
-    for line in out.lines() {
-        let mut c = line.split('\t');
-        let (Some(a), Some(d), Some(path)) = (c.next(), c.next(), c.next()) else {
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(rec) = parts.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(rec);
+        let mut cols = s.splitn(3, '\t');
+        let (Some(a), Some(d), Some(rest)) = (cols.next(), cols.next(), cols.next()) else {
             continue;
         };
+        let path = if rest.is_empty() {
+            // Rename format under `--numstat -z`: "<add>\t<del>\t\0<old>\0<new>\0"
+            let _old = parts.next();
+            parts
+                .next()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default()
+        } else {
+            rest.to_string()
+        };
+        if path.is_empty() {
+            continue;
+        }
         mass.files_changed += 1;
         let (add, del) = (a.parse().unwrap_or(0), d.parse().unwrap_or(0));
-        if is_test_path(path) {
+        if is_test_path(&path) {
             mass.test_added += add;
             mass.test_deleted += del;
         } else {
@@ -101,7 +143,7 @@ pub fn run_hygiene(
     base: Option<&str>,
     strict_mass: bool,
 ) -> Result<HygieneReport, String> {
-    let root = repo_root(repo_dir)?;
+    let root = checkout_root(repo_dir)?;
     let mut findings = Vec::new();
     let claude = root.join("CLAUDE.md");
     if root.join("AGENTS.md").is_file() {
@@ -129,7 +171,11 @@ pub fn run_hygiene(
                 "-c",
                 "core.quotepath=false",
                 "diff",
-                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-M",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--unified=0",
                 "--no-color",
                 rev,
@@ -155,7 +201,7 @@ pub fn run_hygiene(
     }
 
     for p in scratch_candidates {
-        if has_ext(&p, &["bak", "orig", "tmp"]) && root.join(&p).exists() {
+        if has_ext(&p, &["bak", "orig", "tmp"]) && fs::symlink_metadata(root.join(&p)).is_ok() {
             findings.push(format!("scratch file: {p}"));
         }
     }
@@ -200,7 +246,7 @@ pub fn scan_unified_diff(diff: &str, findings: &mut Vec<String>) {
 }
 
 fn scan_added_line(file: &str, added: &str, findings: &mut Vec<String>) {
-    if let Some(c) = extract_comment(added)
+    if let Some(c) = extract_comment(file, added)
         && has_bare_todo(c)
     {
         findings.push(format!(
@@ -210,15 +256,17 @@ fn scan_added_line(file: &str, added: &str, findings: &mut Vec<String>) {
     }
 }
 
-fn extract_comment(line: &str) -> Option<&str> {
+fn extract_comment<'a>(file: &str, line: &'a str) -> Option<&'a str> {
+    let allow_dash = supports_dash_comment(file);
     let t = line.trim_start();
-    if t.starts_with("#[") || t.starts_with("#!") {
-        // Rust attribute or shebang; still scan for trailing inline comment below.
-    } else {
-        for pfx in ["//", "/*", "*", "<!--", "--", "#"] {
+    if !t.starts_with("#[") && !t.starts_with("#!") {
+        for pfx in ["//", "/*", "*", "<!--", "#"] {
             if let Some(rest) = t.strip_prefix(pfx) {
                 return Some(rest);
             }
+        }
+        if allow_dash && let Some(rest) = t.strip_prefix("--") {
+            return Some(rest);
         }
     }
     let (mut sq, mut dq, mut esc, b) = (false, false, false, line.as_bytes());
@@ -244,7 +292,7 @@ fn extract_comment(line: &str) -> Option<&str> {
             if b[i..].starts_with(b"<!--") {
                 return Some(&line[i + 4..]);
             }
-            if b[i..].starts_with(b"--") && i > 0 && b[i - 1].is_ascii_whitespace() {
+            if allow_dash && b[i..].starts_with(b"--") && i > 0 && b[i - 1].is_ascii_whitespace() {
                 return Some(&line[i + 2..]);
             }
             if c == b'#'

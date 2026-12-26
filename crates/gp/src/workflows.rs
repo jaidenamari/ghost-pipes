@@ -5,7 +5,9 @@ use std::process::Command;
 use clap::{ArgAction, Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use crate::{absolutize, atomic_write, diff_changed_paths, fnv1a_hex8, gp_state_dir, has_ext};
+use crate::{
+    absolutize, atomic_write, checkout_root, diff_changed_paths, fnv1a_hex8, gp_state_dir, has_ext,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,6 +156,30 @@ pub const CATALOG: &[(&str, &str)] = &[
     ),
 ];
 
+const CORE_KEYWORDS: &[&str] = &[
+    "core",
+    "engine",
+    "codec",
+    "parser",
+    "protocol",
+    "runtime",
+    "storage",
+    "compiler",
+    "vm",
+    "crypto",
+    "auth",
+    "lock",
+    "wal",
+    "consensus",
+    "merkle",
+    "raft",
+    "paxos",
+    "btree",
+    "mvcc",
+    "sandbox",
+    "policy",
+];
+
 #[derive(Debug, Clone, Default, Args)]
 pub struct WorkflowOpts {
     #[arg(long)]
@@ -203,7 +229,36 @@ pub fn parse_workflow_csv(inputs: &[String]) -> Vec<String> {
 }
 
 pub fn diff_paths(repo: &Path, rev: &str) -> Result<Vec<String>, String> {
-    diff_changed_paths(repo, rev)
+    let root = checkout_root(repo)?;
+    diff_changed_paths(&root, rev)
+}
+
+#[must_use]
+pub fn split_identifier_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for raw in input.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw.is_empty() {
+            continue;
+        }
+        let b = raw.as_bytes();
+        let mut start = 0;
+        for i in 1..b.len() {
+            let prev = b[i - 1];
+            let cur = b[i];
+            let next = b.get(i + 1).copied();
+            let lower_to_upper =
+                (prev.is_ascii_lowercase() || prev.is_ascii_digit()) && cur.is_ascii_uppercase();
+            let acronym_end = prev.is_ascii_uppercase()
+                && cur.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase());
+            if lower_to_upper || acronym_end {
+                tokens.push(raw[start..i].to_ascii_lowercase());
+                start = i;
+            }
+        }
+        tokens.push(raw[start..].to_ascii_lowercase());
+    }
+    tokens
 }
 
 #[must_use]
@@ -230,11 +285,12 @@ pub fn is_migration_path(path: &str) -> bool {
 
 #[must_use]
 pub fn is_boundary_path(path: &str) -> bool {
-    let lc = path.replace('\\', "/").to_ascii_lowercase();
+    let norm = path.replace('\\', "/");
+    let lc = norm.to_ascii_lowercase();
     let file = lc.rsplit('/').next().unwrap_or(&lc);
     let compose = file.contains("compose") && has_ext(file, &["yml", "yaml"]);
-    let pty_tok = lc.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
-        tok == "pty" || tok.starts_with("pty") || (tok.ends_with("pty") && !tok.ends_with("empty"))
+    let pty_tok = split_identifier_tokens(&norm).iter().any(|tok| {
+        tok == "pty" || tok.starts_with("pty") || (tok.ends_with("pty") && tok != "empty")
     });
     has_ext(file, &["service"])
         || lc.contains("cloud-init")
@@ -262,16 +318,19 @@ pub fn path_floors(paths: &[String]) -> Vec<String> {
 #[must_use]
 pub fn recommended_tube(paths: &[String]) -> &'static str {
     let is_core = |p: &str| {
-        is_boundary_path(p)
-            || p.replace('\\', "/")
-                .to_ascii_lowercase()
-                .split('/')
-                .any(|s| {
-                    matches!(
-                        s,
-                        "core" | "engine" | "codec" | "parser" | "protocol" | "runtime" | "storage"
-                    )
-                })
+        if is_boundary_path(p) {
+            return true;
+        }
+        let norm = p.replace('\\', "/");
+        let lc = norm.to_ascii_lowercase();
+        if lc.split('/').any(|s| CORE_KEYWORDS.contains(&s)) {
+            return true;
+        }
+        let file = norm.rsplit('/').next().unwrap_or(&norm);
+        let stem = file.split('.').next().unwrap_or(file);
+        split_identifier_tokens(stem)
+            .iter()
+            .any(|tok| CORE_KEYWORDS.contains(&tok.as_str()))
     };
     if paths.iter().any(|p| is_core(p)) {
         return "core";

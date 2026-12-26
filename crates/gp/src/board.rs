@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -11,9 +12,25 @@ use crate::workflows::{
     resolve_tube_workflows,
 };
 use crate::{
-    atomic_write, diff_changed_paths, git, git_ok, git_status_z, gp_state_dir, has_ext, repo_key,
-    repo_root, utc_now_iso, write_json, write_working_tree,
+    RepoIdentity, atomic_write, checkout_root, diff_changed_paths, git, git_ok, git_status_z,
+    gp_state_dir, has_ext, repo_identity, utc_now_iso, write_json, write_working_tree,
 };
+
+const REGENERABLE_CACHE_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".gradle",
+];
 
 fn default_stage() -> String {
     "intake".into()
@@ -34,6 +51,8 @@ pub struct OpenArgs {
     pub goal: Option<String>,
     #[arg(long)]
     pub in_place: bool,
+    #[arg(long)]
+    pub force: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -135,7 +154,17 @@ pub struct CloseReceipt {
     pub gate_cmd: Option<String>,
     pub gate_status: String,
     pub gate_exit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_to: Option<String>,
     pub closed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrashEntry {
+    pub repo_key: String,
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
 }
 
 fn validate_ident(val: &str, kind: &str) -> Result<(), String> {
@@ -161,124 +190,99 @@ pub fn is_doc_path(path: &str) -> bool {
             .any(|p| lc.starts_with(p))
 }
 
-#[must_use]
-pub fn is_regenerable_build_path(path: &str) -> bool {
-    path.replace('\\', "/")
-        .trim_end_matches('/')
-        .split('/')
-        .any(|seg| {
-            matches!(
-                seg,
-                "target"
-                    | "node_modules"
-                    | "dist"
-                    | "build"
-                    | ".next"
-                    | ".nuxt"
-                    | ".svelte-kit"
-                    | ".turbo"
-                    | ".parcel-cache"
-                    | "__pycache__"
-                    | ".pytest_cache"
-                    | ".mypy_cache"
-                    | ".ruff_cache"
-                    | ".cache"
-                    | ".gradle"
-                    | ".DS_Store"
-            )
-        })
+fn is_sensitive_filename(name: &str) -> bool {
+    let lc = name.to_ascii_lowercase();
+    lc == ".env"
+        || lc.starts_with(".env.")
+        || lc.contains(".local")
+        || lc.contains("secret")
+        || lc.contains(".sqlite")
+        || has_ext(&lc, &["env", "key", "pem", "p12", "pfx", "db"])
+}
+
+fn walk_sensitive(base: &Path, rel: &str, out: &mut Vec<String>) {
+    let dir = base.join(rel);
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{name}", rel.trim_end_matches('/'))
+        };
+        if is_sensitive_filename(&name) {
+            out.push(child_rel);
+        } else if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            walk_sensitive(base, &child_rel, out);
+        }
+    }
+}
+
+fn blocking_ignored_paths(wt: &Path, ignored: &[String]) -> Vec<String> {
+    let mut blocking = Vec::new();
+    for entry in ignored {
+        let norm = entry.replace('\\', "/");
+        let trimmed = norm.trim_end_matches('/');
+        if trimmed.rsplit('/').next() == Some(".DS_Store") {
+            continue;
+        }
+        if norm.ends_with('/') {
+            let leaf = trimmed.rsplit('/').next().unwrap_or("");
+            if REGENERABLE_CACHE_DIRS.contains(&leaf) {
+                walk_sensitive(wt, trimmed, &mut blocking);
+                continue;
+            }
+        }
+        blocking.push(entry.clone());
+    }
+    blocking
 }
 
 fn allocate_worktree_dir(
     state: &Path,
-    root: &Path,
-    repo_name: &str,
-    rkey: &str,
+    ident: &RepoIdentity,
     lane: &str,
 ) -> Result<PathBuf, String> {
-    let root_s = root.display().to_string();
-    let short_parent = state.join("worktrees").join(repo_name);
+    let common_s = ident.common_git_dir.display().to_string();
+    let short_parent = state.join("worktrees").join(&ident.repo_name);
     let marker = short_parent.join(".gp-repo");
     let short_lane = short_parent.join(lane);
 
     let owned_by_other = if marker.is_file() {
-        fs::read_to_string(&marker).map_or(true, |s| s.trim() != root_s)
+        fs::read_to_string(&marker).map_or(true, |s| s.trim() != common_s)
     } else if short_lane.join(".git").exists() {
-        repo_root(&short_lane).ok().as_deref() != Some(root)
+        repo_identity(&short_lane).ok().map(|i| i.common_git_dir)
+            != Some(ident.common_git_dir.clone())
     } else if short_parent.is_dir() {
-        subdirs(&short_parent)
-            .ok()
-            .into_iter()
-            .flatten()
-            .any(|d| d.join(".git").exists() && repo_root(&d).ok().as_deref() != Some(root))
+        subdirs(&short_parent).ok().into_iter().flatten().any(|d| {
+            d.join(".git").exists()
+                && repo_identity(&d).ok().map(|i| i.common_git_dir)
+                    != Some(ident.common_git_dir.clone())
+        })
     } else {
         false
     };
 
     let parent = if owned_by_other {
-        state.join("worktrees").join(rkey)
+        state.join("worktrees").join(&ident.board_key)
     } else {
         short_parent
     };
     fs::create_dir_all(&parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    atomic_write(&parent.join(".gp-repo"), format!("{root_s}\n").as_bytes())?;
+    atomic_write(&parent.join(".gp-repo"), format!("{common_s}\n").as_bytes())?;
     Ok(parent.join(lane))
 }
 
 pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> {
     validate_ident(&opts.lane, "lane")?;
-    let root = repo_root(&opts.repo)?;
-    let (repo_name, rkey) = repo_key(&root);
+    let ident = repo_identity(&opts.repo)?;
     let state = gp_state_dir()?;
-    let ldir = state.join("board").join(&rkey).join(&opts.lane);
+    let ldir = state.join("board").join(&ident.board_key).join(&opts.lane);
 
-    let (wt, branch) = if opts.in_place {
-        let cur = git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])?
-            .trim()
-            .into();
-        (root.clone(), opts.branch.clone().unwrap_or(cur))
-    } else {
-        let wt = allocate_worktree_dir(&state, &root, &repo_name, &rkey, &opts.lane)?;
-        let br = opts
-            .branch
-            .clone()
-            .unwrap_or_else(|| format!("gp/{}", opts.lane));
-        if wt.join(".git").exists() {
-            if repo_root(&wt)? != root {
-                return Err(format!("worktree {} belongs to another repo", wt.display()));
-            }
-        } else {
-            let wt_s = wt.display().to_string();
-            let exists = git_ok(
-                &root,
-                &[
-                    "show-ref",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{br}"),
-                ],
-            );
-            let cmd: &[&str] = if exists {
-                &["worktree", "add", &wt_s, &br]
-            } else {
-                &["worktree", "add", "-b", &br, &wt_s, "HEAD"]
-            };
-            git(&root, cmd)?;
-        }
-        (wt, br)
-    };
-
-    let prev = read_json::<LaneRecord>(&ldir.join("lane.json"))
-        .ok()
-        .filter(|p| p.status == "open");
-    let (base_sha, cur_stage, transitions) = match prev {
-        Some(p) => (p.meta.base_sha, p.meta.stage, p.transitions),
-        None => (
-            git(&wt, &["rev-parse", "HEAD"])?.trim().into(),
-            default_stage(),
-            Vec::new(),
-        ),
-    };
     let explicit = parse_workflow_csv(&opts.wf.workflows);
     let resolved = resolve_tube_workflows(
         opts.wf.tube.as_deref(),
@@ -287,6 +291,70 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
         &opts.wf.for_paths,
         opts.wf.exact,
     )?;
+
+    let (wt, branch) = if opts.in_place {
+        let top = checkout_root(&opts.repo)?;
+        let cur = git(&top, &["rev-parse", "--abbrev-ref", "HEAD"])?
+            .trim()
+            .into();
+        (top, opts.branch.clone().unwrap_or(cur))
+    } else {
+        let wt = allocate_worktree_dir(&state, &ident, &opts.lane)?;
+        let br = opts
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("gp/{}", opts.lane));
+        if wt.join(".git").exists() {
+            if repo_identity(&wt)?.common_git_dir != ident.common_git_dir {
+                return Err(format!("worktree {} belongs to another repo", wt.display()));
+            }
+        } else {
+            let wt_s = wt.display().to_string();
+            let exists = git_ok(
+                &ident.common_git_dir,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{br}"),
+                ],
+            );
+            if exists {
+                git(&ident.common_git_dir, &["worktree", "add", &wt_s, &br])?;
+            } else {
+                let start = git(&opts.repo, &["rev-parse", "HEAD"])?.trim().to_string();
+                git(
+                    &ident.common_git_dir,
+                    &["worktree", "add", "-b", &br, &wt_s, &start],
+                )?;
+            }
+        }
+        (wt, br)
+    };
+
+    let prev = read_json::<LaneRecord>(&ldir.join("lane.json"))
+        .ok()
+        .filter(|p| p.status == "open");
+    if let Some(ref p) = prev
+        && !opts.force
+        && (p.meta.tube != resolved.0 || Path::new(&p.worktree) != wt.as_path())
+    {
+        return Err(format!(
+            "lane '{}' is already open with tube={} worktree={}; pass --force to replace",
+            opts.lane,
+            p.meta.tube.as_deref().unwrap_or("-"),
+            p.worktree
+        ));
+    }
+
+    let (base_sha, cur_stage, transitions) = match prev {
+        Some(p) => (p.meta.base_sha, p.meta.stage, p.transitions),
+        None => (
+            git(&wt, &["rev-parse", "HEAD"])?.trim().into(),
+            default_stage(),
+            Vec::new(),
+        ),
+    };
     let bpath = ldir.join("BUNDLE.md");
     let argv = if let Some(h) = opts.harness {
         Some(
@@ -308,7 +376,7 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
 
     let meta = LaneMeta {
         lane: opts.lane.clone(),
-        repo: root.display().to_string(),
+        repo: ident.repo_name,
         branch,
         tube: resolved.0,
         role: opts.wf.role,
@@ -336,10 +404,10 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
 pub fn stage_lane(opts: &StageArgs) -> Result<StageStamp, String> {
     validate_ident(&opts.lane, "lane")?;
     validate_ident(&opts.stage, "stage")?;
-    let root = repo_root(&opts.repo)?;
+    let ident = repo_identity(&opts.repo)?;
     let lfile = gp_state_dir()?
         .join("board")
-        .join(repo_key(&root).1)
+        .join(&ident.board_key)
         .join(&opts.lane)
         .join("lane.json");
     let mut rec: LaneRecord = read_json(&lfile)?;
@@ -370,7 +438,7 @@ pub fn list_board(repo_filter: Option<&Path>, all: bool) -> Result<Vec<BoardRow>
         return Ok(Vec::new());
     }
     let want = match repo_filter {
-        Some(r) => Some(repo_key(&repo_root(r)?).1),
+        Some(r) => Some(repo_identity(r)?.board_key),
         None => None,
     };
     let mut rows = Vec::new();
@@ -438,24 +506,101 @@ fn run_gate(cmd: &str, wt: &Path) -> (String, Option<i32>) {
     }
 }
 
-fn is_merged_into(root: &Path, target: &str, head_sha: &str) -> bool {
-    if git_ok(root, &["merge-base", "--is-ancestor", head_sha, target]) {
+fn is_merged_into(common_git_dir: &Path, target: &str, head_sha: &str) -> bool {
+    if git_ok(
+        common_git_dir,
+        &["merge-base", "--is-ancestor", head_sha, target],
+    ) {
         return true;
     }
-    let Ok(target_tree) = git(root, &["rev-parse", &format!("{target}^{{tree}}")]) else {
+    let Ok(target_tree) = git(
+        common_git_dir,
+        &["rev-parse", &format!("{target}^{{tree}}")],
+    ) else {
         return false;
     };
-    git(root, &["merge-tree", "--write-tree", target, head_sha])
-        .is_ok_and(|merged_tree| merged_tree.trim() == target_tree.trim())
+    git(
+        common_git_dir,
+        &["merge-tree", "--write-tree", target, head_sha],
+    )
+    .is_ok_and(|merged_tree| merged_tree.trim() == target_tree.trim())
+}
+
+fn is_worktree_locked(common_git_dir: &Path, wt: &Path) -> bool {
+    let wt_git = fs::canonicalize(wt)
+        .unwrap_or_else(|_| wt.to_path_buf())
+        .join(".git");
+    let wt_admin = common_git_dir.join("worktrees");
+    subdirs(&wt_admin).ok().into_iter().flatten().any(|dir| {
+        if !dir.join("locked").exists() {
+            return false;
+        }
+        fs::read_to_string(dir.join("gitdir")).is_ok_and(|s| {
+            let p = PathBuf::from(s.trim());
+            fs::canonicalize(&p).unwrap_or(p) == wt_git
+        })
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("entry: {e}"))?;
+        let (sp, dp) = (entry.path(), dst.join(entry.file_name()));
+        let ft = entry.file_type().map_err(|e| format!("type: {e}"))?;
+        if ft.is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&sp).map_err(|e| format!("readlink: {e}"))?;
+                std::os::unix::fs::symlink(target, &dp).map_err(|e| format!("symlink: {e}"))?;
+            }
+        } else {
+            fs::copy(&sp, &dp).map_err(|e| format!("copy {}: {e}", sp.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn trash_worktree(
+    state: &Path,
+    board_key: &str,
+    lane: &str,
+    wt: &Path,
+    common_git_dir: &Path,
+) -> Result<PathBuf, String> {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let dest = state
+        .join("trash")
+        .join(board_key)
+        .join(format!("{lane}-{ms}"));
+    if let Some(p) = dest.parent() {
+        fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?;
+    }
+    if let Err(err) = fs::rename(wt, &dest) {
+        if err.raw_os_error() == Some(18) {
+            copy_dir_recursive(wt, &dest)?;
+            fs::remove_dir_all(wt).map_err(|e| format!("remove {}: {e}", wt.display()))?;
+        } else {
+            return Err(format!(
+                "trash {} -> {}: {err}",
+                wt.display(),
+                dest.display()
+            ));
+        }
+    }
+    git(common_git_dir, &["worktree", "prune"])?;
+    Ok(dest)
 }
 
 pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     validate_ident(&opts.lane, "lane")?;
-    let root = repo_root(&opts.repo)?;
-    let ldir = gp_state_dir()?
-        .join("board")
-        .join(repo_key(&root).1)
-        .join(&opts.lane);
+    let ident = repo_identity(&opts.repo)?;
+    let state = gp_state_dir()?;
+    let ldir = state.join("board").join(&ident.board_key).join(&opts.lane);
     let lfile = ldir.join("lane.json");
     let mut rec: LaneRecord = read_json(&lfile)?;
     if rec.status == "closed" && !opts.force {
@@ -469,18 +614,30 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
         return Err(format!("lane worktree missing: {}", wt.display()));
     }
 
-    let head_sha = git(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
-    let status = git_status_z(&wt)?;
-    let is_dirty = !status.dirty_non_ignored.is_empty();
+    let pre_tree = git(&wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string();
+    let pre_status = git_status_z(&wt)?;
     let hyg = run_hygiene(&wt, Some(&rec.meta.base_sha), false)?;
     let (gate_status, gate_exit) = match opts.gate.as_deref() {
         None => ("skipped".to_string(), None),
         Some(cmd) => run_gate(cmd, &wt),
     };
 
+    // Re-check status & HEAD^{tree} after the gate runs so gate side-effects cannot forge a clean receipt.
+    let head_sha = git(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
+    let post_tree = git(&wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string();
+    let post_status = git_status_z(&wt)?;
+    let is_dirty = !post_status.dirty_non_ignored.is_empty();
+    let gate_mutated = opts.gate.is_some()
+        && (post_tree != pre_tree || post_status.dirty_non_ignored != pre_status.dirty_non_ignored);
+
     let mut blockers = Vec::new();
     if !opts.force {
-        if is_dirty {
+        if gate_mutated {
+            blockers.push(
+                "gate modified worktree files; inspect and commit so tree_sha matches what passed"
+                    .into(),
+            );
+        } else if is_dirty {
             blockers.push("uncommitted changes in worktree; commit or clean before closing".into());
         }
         if !hyg.ok {
@@ -508,31 +665,32 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     }
 
     if opts.remove_worktree && !rec.in_place && !opts.discard_worktree {
+        if is_worktree_locked(&ident.common_git_dir, &wt) {
+            blockers.push(format!(
+                "worktree {} is locked; unlock or pass --discard-worktree",
+                wt.display()
+            ));
+        }
         if is_dirty {
             blockers.push(format!(
                 "refusing --remove-worktree; uncommitted files would be lost: {} (pass --discard-worktree to delete)",
-                status.dirty_non_ignored.join(", ")
+                post_status.dirty_non_ignored.join(", ")
             ));
         }
-        let non_build_ignored: Vec<&str> = status
-            .ignored
-            .iter()
-            .map(String::as_str)
-            .filter(|p| !is_regenerable_build_path(p))
-            .collect();
-        if !non_build_ignored.is_empty() {
+        let non_build = blocking_ignored_paths(&wt, &post_status.ignored);
+        if !non_build.is_empty() {
             blockers.push(format!(
                 "refusing --remove-worktree; non-build ignored files would be lost: {} (pass --discard-worktree to delete)",
-                non_build_ignored.join(", ")
+                non_build.join(", ")
             ));
         }
         let has_main = git_ok(
-            &root,
+            &ident.common_git_dir,
             &["show-ref", "--verify", "--quiet", "refs/heads/main"],
         );
         let merged = head_sha == rec.meta.base_sha
-            || is_merged_into(&root, "HEAD", &head_sha)
-            || (has_main && is_merged_into(&root, "main", &head_sha));
+            || is_merged_into(&ident.common_git_dir, "HEAD", &head_sha)
+            || (has_main && is_merged_into(&ident.common_git_dir, "main", &head_sha));
         if !merged {
             blockers.push(format!(
                 "unmerged commit {}; merge or pass --discard-worktree",
@@ -548,18 +706,21 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     let tree_sha = if is_dirty {
         write_working_tree(&wt)?
     } else {
-        git(&wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string()
+        post_tree
     };
 
-    if opts.remove_worktree && !rec.in_place {
-        let wt_s = wt.display().to_string();
-        let rm: &[&str] = if opts.discard_worktree {
-            &["worktree", "remove", "--force", &wt_s]
-        } else {
-            &["worktree", "remove", &wt_s]
-        };
-        git(&root, rm)?;
-    }
+    let trashed_to = if opts.remove_worktree && !rec.in_place {
+        let dest = trash_worktree(
+            &state,
+            &ident.board_key,
+            &opts.lane,
+            &wt,
+            &ident.common_git_dir,
+        )?;
+        Some(dest.display().to_string())
+    } else {
+        None
+    };
 
     let closed_at = utc_now_iso();
     let receipt = CloseReceipt {
@@ -573,6 +734,7 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
         gate_cmd: opts.gate.clone(),
         gate_status,
         gate_exit,
+        trashed_to,
         closed_at: closed_at.clone(),
     };
     write_json(&ldir.join("receipt.json"), &receipt)?;
@@ -580,6 +742,69 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     rec.closed_at = Some(closed_at);
     write_json(&lfile, &rec)?;
     Ok(receipt)
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in rd.filter_map(Result::ok) {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        total += if meta.is_dir() {
+            dir_size(&entry.path())
+        } else {
+            meta.len()
+        };
+    }
+    total
+}
+
+pub fn list_trash() -> Result<Vec<TrashEntry>, String> {
+    let root = gp_state_dir()?.join("trash");
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for rdir in subdirs(&root)? {
+        let rk = rdir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        for item in subdirs(&rdir)? {
+            let name = item
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            out.push(TrashEntry {
+                repo_key: rk.clone(),
+                name,
+                path: item.display().to_string(),
+                bytes: dir_size(&item),
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn empty_trash() -> Result<usize, String> {
+    let root = gp_state_dir()?.join("trash");
+    if !root.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for rdir in subdirs(&root)? {
+        for item in subdirs(&rdir)? {
+            fs::remove_dir_all(&item).map_err(|e| format!("remove {}: {e}", item.display()))?;
+            removed += 1;
+        }
+        let _ = fs::remove_dir(&rdir);
+    }
+    Ok(removed)
 }
 
 fn subdirs(dir: &Path) -> Result<Vec<PathBuf>, String> {

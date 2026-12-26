@@ -2,11 +2,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{ArgAction, CommandFactory, Parser, Subcommand};
+use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use gp::board::{
-    CloseArgs, OpenArgs, StageArgs, close_lane, list_board, open_lane, short_sha, stage_lane,
+    CloseArgs, OpenArgs, StageArgs, close_lane, empty_trash, list_board, list_trash, open_lane,
+    short_sha, stage_lane,
 };
 use gp::hygiene::run_hygiene;
 use gp::resolve_gp_home;
@@ -30,7 +31,7 @@ const SKILL_GUIDE: &str = "\
 ## Monotonic Path-Floor Rules (override with --exact; tube precedence: core > migration > ui > surgical)
 - Migration (`migrations/`, `*.sql`, `prisma/schema.*`, `*migration*`) -> `real-boundary`
 - UI (`*.html|css|scss|tsx|jsx`, `page|site|theme`) -> `ui-validate`
-- Boundary (`*.service`, `*cloud-init*`, `deploy`, `*Dockerfile*`, `*compose*.y[a]ml`, `pty` token) -> `real-boundary`
+- Boundary (`*.service`, `*cloud-init*`, `deploy`, `*Dockerfile*`, `*compose*.y[a]ml`, `pty` token incl. CamelCase) -> `real-boundary`
 
 ## Commands
 - `gp workflows [--tube <t>] [--role <r>] [--for <path>...] [--diff <rev>] [--exact] [--json]`
@@ -38,16 +39,23 @@ const SKILL_GUIDE: &str = "\
   `         [--workflow <csv>] [--for <path>...] [--cwd <dir>] [--model <m>] [--effort <e>]`
   `         [--task <text>] [--bundle-out <path>] [--exact] [--print-argv] [--json]`
 - `gp open <lane> [--repo <dir>] [--branch <name>] [--tube <t>] [--role <r>] [--workflow <csv>]`
-  `        [--for <path>...] [--harness <h>] [--goal <text>] [--in-place] [--exact] [--json]`
+  `        [--for <path>...] [--harness <h>] [--goal <text>] [--in-place] [--force] [--exact] [--json]`
 - `gp stage <lane> <stage> [--repo <dir>] [--role <r>] [--note <text>] [--json]`
 - `gp board [--repo <dir>] [--all] [--json]`
 - `gp close <lane> [--repo <dir>] [--gate <cmd>] [--remove-worktree] [--discard-worktree] [--force] [--json]`
-  Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`).
-  Refuses uncommitted edits, unhealthy diffs, failed gates, read-only code edits, or re-closing (`--force` overrides).
-  `--remove-worktree` refuses dirty, non-build gitignored (lists exact paths; lets build caches like target/node_modules pass), or unmerged worktrees (`--discard-worktree` overrides).
+  Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`) after verifying post-gate tree cleanliness.
+  Refuses uncommitted/skip-worktree/gate-mutated edits, unhealthy diffs, failed gates, read-only code edits, or re-closing (`--force` overrides).
+  `--remove-worktree` moves worktree into `~/.gp/trash/` (never rm -rf); refuses dirty, non-cache ignored files (listing exact paths), locked, or unmerged worktrees (`--discard-worktree` overrides).
+- `gp trash [list|empty] [--json]`
 - `gp hygiene [--repo <dir>] [--base <rev>] [--strict-mass] [--json]`
-  Checks valid `--base`, `CLAUDE.md == @AGENTS.md`, bare TODO/FIXME, scratch files, and `test:src` diff mass.
+  Checks valid `--base`, `CLAUDE.md == @AGENTS.md`, bare TODO/FIXME (immune to user diff config & pure renames), scratch files, and `test:src` diff mass.
 ";
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TrashAction {
+    List,
+    Empty,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -106,6 +114,12 @@ enum Commands {
         json: bool,
     },
     Close(CloseArgs),
+    Trash {
+        #[arg(value_enum, default_value_t = TrashAction::List)]
+        action: TrashAction,
+        #[arg(long)]
+        json: bool,
+    },
     Hygiene {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
@@ -325,8 +339,12 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                     short_sha(&r.head_sha)
                 );
                 let m = &r.mass;
+                let trashed = r
+                    .trashed_to
+                    .as_deref()
+                    .map_or_else(String::new, |p| format!("  trashed={p}"));
                 println!(
-                    "closed {}  {rev}  tree={}  files={}  src=+{}/-{}  test=+{}/-{}  hygiene={}  gate={}",
+                    "closed {}  {rev}  tree={}  files={}  src=+{}/-{}  test=+{}/-{}  hygiene={}  gate={}{trashed}",
                     r.meta.lane,
                     short_sha(&r.tree_sha),
                     m.files_changed,
@@ -340,6 +358,33 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Trash { action, json } => match action {
+            TrashAction::List => {
+                let items = list_trash()?;
+                if json {
+                    out_json(&items)?;
+                } else if items.is_empty() {
+                    println!("trash empty");
+                } else {
+                    for it in items {
+                        println!(
+                            "{:<24} {:<24} {:>10}B  {}",
+                            it.repo_key, it.name, it.bytes, it.path
+                        );
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            TrashAction::Empty => {
+                let removed = empty_trash()?;
+                if json {
+                    out_json(&serde_json::json!({ "removed": removed }))?;
+                } else {
+                    println!("emptied trash ({removed} worktrees removed)");
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Commands::Hygiene {
             repo,
             base,

@@ -9,6 +9,13 @@ use std::{env, fs};
 
 use serde::Serialize;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoIdentity {
+    pub common_git_dir: PathBuf,
+    pub repo_name: String,
+    pub board_key: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorktreeStatus {
     pub dirty_non_ignored: Vec<String>,
@@ -92,6 +99,15 @@ pub fn fnv1a_hex8(s: &str) -> String {
 }
 
 #[must_use]
+pub fn fnv1a64_hex12(s: &str) -> String {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for b in s.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:012x}", h & 0x0000_ffff_ffff_ffff)
+}
+
+#[must_use]
 pub fn utc_now_iso() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -138,28 +154,50 @@ pub fn verify_commit(dir: &Path, rev: &str) -> Result<String, String> {
         .to_string())
 }
 
-pub fn repo_root(dir: &Path) -> Result<PathBuf, String> {
-    let common_raw = git(
+pub fn repo_identity(dir: &Path) -> Result<RepoIdentity, String> {
+    let raw = git(
         dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    let common = fs::canonicalize(common_raw.trim())
-        .map_err(|e| format!("canonicalize {}: {e}", common_raw.trim()))?;
-    if common.file_name().and_then(|s| s.to_str()) == Some(".git")
-        && let Some(parent) = common.parent()
-    {
-        return fs::canonicalize(parent)
-            .map_err(|e| format!("canonicalize {}: {e}", parent.display()));
-    }
-    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
-    fs::canonicalize(top.trim()).map_err(|e| format!("canonicalize {}: {e}", top.trim()))
+    let common_git_dir =
+        fs::canonicalize(raw.trim()).map_err(|e| format!("canonicalize {}: {e}", raw.trim()))?;
+    let fname = common_git_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo");
+    let repo_name = if fname == ".git" {
+        common_git_dir
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo")
+            .to_string()
+    } else {
+        let stripped = fname.strip_suffix(".git").unwrap_or(fname);
+        if stripped.is_empty() {
+            "repo"
+        } else {
+            stripped
+        }
+        .to_string()
+    };
+    let board_key = format!(
+        "{repo_name}--{}",
+        fnv1a64_hex12(&common_git_dir.to_string_lossy())
+    );
+    Ok(RepoIdentity {
+        common_git_dir,
+        repo_name,
+        board_key,
+    })
 }
 
-#[must_use]
-pub fn repo_key(root: &Path) -> (String, String) {
-    let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
-    let hash = fnv1a_hex8(&root.to_string_lossy());
-    (name.into(), format!("{name}--{hash}"))
+pub fn checkout_root(dir: &Path) -> Result<PathBuf, String> {
+    let raw = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+    )?;
+    fs::canonicalize(raw.trim()).map_err(|e| format!("canonicalize {}: {e}", raw.trim()))
 }
 
 pub fn git_status_z(dir: &Path) -> Result<WorktreeStatus, String> {
@@ -202,12 +240,56 @@ pub fn git_status_z(dir: &Path) -> Result<WorktreeStatus, String> {
             }
         }
     }
+
+    // Detect edits hidden by skip-worktree ('S'/'s') or assume-unchanged (lowercase tag).
+    if let Ok(ls_raw) = git_bytes(dir, &["ls-files", "-v", "-z"]) {
+        for rec in ls_raw.split(|&b| b == 0) {
+            if rec.len() < 3 || rec[1] != b' ' {
+                continue;
+            }
+            let tag = rec[0];
+            if tag != b'S' && !tag.is_ascii_lowercase() {
+                continue;
+            }
+            let path = String::from_utf8_lossy(&rec[2..]).into_owned();
+            if st.dirty_non_ignored.contains(&path) {
+                continue;
+            }
+            let full = dir.join(&path);
+            let changed = match git(dir, &["rev-parse", &format!("HEAD:{path}")]) {
+                Ok(head_oid) => {
+                    if fs::symlink_metadata(&full).is_err() {
+                        true
+                    } else {
+                        let full_s = full.display().to_string();
+                        git(dir, &["hash-object", "--", &full_s])
+                            .map_or(true, |work_oid| work_oid.trim() != head_oid.trim())
+                    }
+                }
+                Err(_) => true,
+            };
+            if changed {
+                st.dirty_non_ignored.push(path);
+            }
+        }
+    }
     Ok(st)
 }
 
 pub fn diff_changed_paths(dir: &Path, base: &str) -> Result<Vec<String>, String> {
     let rev = verify_commit(dir, base)?;
-    let raw = git_bytes(dir, &["diff", "--name-only", "--no-renames", "-z", &rev])?;
+    let raw = git_bytes(
+        dir,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &rev,
+        ],
+    )?;
     let mut out = Vec::new();
     for part in raw.split(|&b| b == 0).filter(|b| !b.is_empty()) {
         let p = String::from_utf8_lossy(part).into_owned();

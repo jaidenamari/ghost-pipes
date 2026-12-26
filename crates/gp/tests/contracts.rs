@@ -56,11 +56,11 @@ proptest! {
     fn recommended_tube_resolution_is_strictly_monotone(
         a in prop::collection::vec(prop::sample::select(vec![
             "src/util.rs", "web/App.tsx", "web/theme", "deploy", "Dockerfile",
-            "src/pty_runner.rs", "src/parser/lexer.rs", "migrations/001.sql", "prisma/schema.prisma"
+            "src/WinPtyHost.cs", "src/parser.rs", "migrations/001.sql", "prisma/schema.prisma"
         ]), 0..5),
         extra in prop::collection::vec(prop::sample::select(vec![
             "src/util.rs", "web/App.tsx", "web/theme/tokens.json", "deploy/api.service",
-            "app/Dockerfile.prod", "src/openpty.c", "src/core/mod.rs", "migrations/002.sql"
+            "app/Dockerfile.prod", "src/ConptyConnection.cpp", "src/core/mod.rs", "migrations/002.sql"
         ]), 0..4),
     ) {
         let pa: Vec<String> = a.into_iter().map(Into::into).collect();
@@ -75,7 +75,7 @@ proptest! {
 #[test]
 fn workflows_tubes_roles_floors_and_imbue_contract() {
     assert_eq!(resolve_workflows(&[], &[], false).unwrap(), s(&["direct"]));
-    // Kills M01 (theme/), M02 (Dockerfile), and guards bare dirs + pty tokens
+    // Kills R1-M01 (theme/), R1-M02 (Dockerfile), R2-M8 (ptyprocess/PtyHost), Fault 10 (CamelCase PTY), Q6e (src/parser.rs)
     assert_eq!(
         resolve_workflows(&[], &s(&["web/theme/a.rs"]), false).unwrap(),
         s(&["ui-validate"])
@@ -92,13 +92,22 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
         resolve_workflows(&[], &s(&["deploy"]), false).unwrap(),
         s(&["real-boundary"])
     );
+    for pty_p in [
+        "src/ConptyConnection.cpp",
+        "src/WinPtyHost.cs",
+        "src/IPtyForkOptions.ts",
+        "src/ptyprocess.py",
+    ] {
+        assert_eq!(
+            resolve_workflows(&[], &s(&[pty_p]), false).unwrap(),
+            s(&["real-boundary"]),
+            "{pty_p}"
+        );
+        assert_eq!(recommended_tube(&s(&[pty_p])), "core", "{pty_p}");
+    }
     assert_eq!(
-        resolve_workflows(&[], &s(&["src/empty.rs"]), false).unwrap(),
+        resolve_workflows(&[], &s(&["src/empty.rs", "src/cryptography.rs"]), false).unwrap(),
         s(&["direct"])
-    );
-    assert_eq!(
-        resolve_workflows(&[], &s(&["src/openpty.c"]), false).unwrap(),
-        s(&["real-boundary"])
     );
     assert_eq!(
         resolve_workflows(&s(&["direct"]), &s(&["web/App.tsx", "Dockerfile"]), true).unwrap(),
@@ -106,7 +115,6 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
     );
     assert!(resolve_workflows(&s(&["nonexistent"]), &[], false).is_err());
 
-    // Role-disjoint core + tube expansion + recommended_tube precedence (core > migration > ui > surgical)
     assert_eq!(
         resolve_tube_workflows(Some("design"), None, &[], &s(&["web/App.tsx"]), false)
             .unwrap()
@@ -161,10 +169,7 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
         .1,
         s(&["mutation-challenger", "real-boundary"])
     );
-    assert_eq!(
-        recommended_tube(&s(&["src/parser/lexer.rs", "migrations/001.sql"])),
-        "core"
-    );
+    assert_eq!(recommended_tube(&s(&["src/parser.rs"])), "core");
     assert_eq!(
         recommended_tube(&s(&["migrations/001.sql", "web/App.tsx"])),
         "migration"
@@ -172,7 +177,6 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
     assert_eq!(recommended_tube(&s(&["web/App.tsx"])), "ui");
     assert_eq!(recommended_tube(&s(&["src/util.rs"])), "surgical");
 
-    // Bundle absolute ref rewriting + codex effort + `--` guard for dash-prefixed task
     let gp_home = resolve_gp_home();
     let bundle = compile_bundle(&gp_home, &s(&["proptest-praxis"])).unwrap();
     assert!(
@@ -222,24 +226,79 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
 }
 
 #[test]
-fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
+fn hygiene_diff_config_renames_and_language_comments() {
     let bare = concat!("// TO", "DO: fix");
     let tracked = concat!("// TO", "DO(#42): ok");
-    let lifetime = concat!("pub fn f() -> &'static str { \"x\" } // TO", "DO: rust");
+    // Kills R2-M7 (single-char lifetime 'a with apostrophe in comment) & Fault 09 (-- in .sh vs .sql)
+    let short_lt = concat!(
+        "fn f<'a>(x: &'a str) -> &'a str { x } // TO",
+        "DO: don't skip"
+    );
     let html_todo = concat!("<!-- TO", "DO: html -->");
+    let sh_flag = concat!("if rg --word-regexp TO", "DO src; then exit 1; fi");
+    let sql_todo = concat!("SELECT 1 -- TO", "DO: index");
     let diff = format!(
-        "+++ b/src/a.rs\n+{bare}\n+{tracked}\n+{lifetime}\n+++ b/web/a.html\n+{html_todo}\n+++ b/docs/a.md\n+{bare}\n"
+        "+++ b/src/a.rs\n+{bare}\n+{tracked}\n+{short_lt}\n+++ b/web/a.html\n+{html_todo}\n\
+         +++ b/scripts/no.sh\n+{sh_flag}\n+++ b/db/q.sql\n+{sql_todo}\n+++ b/docs/a.md\n+{bare}\n"
     );
     let mut findings = Vec::new();
     scan_unified_diff(&diff, &mut findings);
-    assert_eq!(findings.len(), 3, "{findings:?}");
+    assert_eq!(findings.len(), 4, "{findings:?}");
     assert!(
         is_test_path("tests/a.rs")
             && is_test_path("src/x_test.go")
             && is_test_path("web/app.spec.ts")
     );
-    assert!(!is_test_path("src/inspect.rs") && !is_test_path("src/latest.rs"));
+    assert!(
+        !is_test_path("src/inspect.rs")
+            && !is_test_path("src/latest.rs")
+            && !is_test_path("specs/design.md")
+    );
 
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("app");
+    init_repo(&repo, "pub fn a() {}\n");
+
+    // Invalid --base errors; missing CLAUDE.md fails; untracked .rs marker fails (kills R2-M5); git rm old.orig passes (kills R2-M6)
+    assert!(run_hygiene(&repo, Some("HEAD~99"), false).is_err());
+    fs::remove_file(repo.join("CLAUDE.md")).unwrap();
+    assert!(!run_hygiene(&repo, None, false).unwrap().ok);
+    fs::write(repo.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+
+    fs::write(repo.join("src/new.rs"), format!("{bare}\n")).unwrap();
+    assert!(!run_hygiene(&repo, None, false).unwrap().ok);
+    fs::remove_file(repo.join("src/new.rs")).unwrap();
+
+    fs::write(repo.join("old.orig"), "x\n").unwrap();
+    git_ok(&repo, &["add", "old.orig"]);
+    git_ok(&repo, &["commit", "-m", "legacy orig"]);
+    git_ok(&repo, &["rm", "old.orig"]);
+    git_ok(&repo, &["commit", "-m", "delete orig"]);
+    assert!(run_hygiene(&repo, Some("HEAD~1"), false).unwrap().ok);
+
+    // Fault 07 (pure rename of old marker passes) & Fault 03 (immune to mnemonicPrefix/noprefix/external)
+    fs::write(repo.join("src/legacy.rs"), format!("{bare}\n")).unwrap();
+    git_ok(&repo, &["add", "src/legacy.rs"]);
+    git_ok(&repo, &["commit", "-m", "legacy todo"]);
+    fs::create_dir_all(repo.join("src/old")).unwrap();
+    git_ok(&repo, &["mv", "src/legacy.rs", "src/old/legacy.rs"]);
+    git_ok(&repo, &["commit", "-m", "pure mv"]);
+    assert!(run_hygiene(&repo, Some("HEAD~1"), false).unwrap().ok);
+
+    git_ok(&repo, &["config", "diff.mnemonicPrefix", "true"]);
+    git_ok(&repo, &["config", "diff.noprefix", "true"]);
+    git_ok(&repo, &["config", "diff.external", "true"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        format!("pub fn a() {{}}\n{bare}\n"),
+    )
+    .unwrap();
+    git_ok(&repo, &["commit", "-am", "add todo"]);
+    assert!(!run_hygiene(&repo, Some("HEAD~1"), false).unwrap().ok);
+}
+
+#[test]
+fn switchboard_worktree_hygiene_exit_lock_trash_and_bare_layout() {
     let tmp = TempDir::new().unwrap();
     let (repo_a, repo_b, state) = (
         tmp.path().join("team-a/app"),
@@ -249,24 +308,6 @@ fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
     init_repo(&repo_a, "pub fn a() {}\n");
     init_repo(&repo_b, "pub fn b() {}\n");
 
-    // Invalid --base errors; missing CLAUDE.md fails; staged .orig & untracked .tmp fail (kills M03)
-    assert!(run_hygiene(&repo_a, Some("HEAD~99"), false).is_err());
-    fs::remove_file(repo_a.join("CLAUDE.md")).unwrap();
-    assert!(!run_hygiene(&repo_a, None, false).unwrap().ok);
-    fs::write(repo_a.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
-    fs::write(repo_a.join("src/a.orig"), "x\n").unwrap();
-    git_ok(&repo_a, &["add", "src/a.orig"]);
-    fs::write(repo_a.join("b.tmp"), "y\n").unwrap();
-    let sc = run_hygiene(&repo_a, None, false).unwrap();
-    assert!(
-        !sc.ok
-            && sc.findings.iter().any(|f| f.contains("a.orig"))
-            && sc.findings.iter().any(|f| f.contains("b.tmp"))
-    );
-    git_ok(&repo_a, &["reset", "--hard", "HEAD"]);
-    fs::remove_file(repo_a.join("b.tmp")).unwrap();
-
-    // Non-ASCII + rename path floors via gp workflows --diff
     let gp_bin = env!("CARGO_BIN_EXE_gp");
     let run_gp = |cwd: &Path, args: &[&str]| {
         Command::new(gp_bin)
@@ -276,28 +317,14 @@ fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
             .output()
             .unwrap()
     };
-    fs::create_dir_all(repo_a.join("deploy")).unwrap();
-    fs::write(repo_a.join("deploy/café.service"), "[Unit]\n").unwrap();
-    let wf_j: serde_json::Value =
-        serde_json::from_slice(&run_gp(&repo_a, &["workflows", "--diff", "HEAD", "--json"]).stdout)
-            .unwrap();
-    assert!(
-        wf_j["resolved"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "real-boundary")
-    );
-    fs::remove_dir_all(repo_a.join("deploy")).unwrap();
+    let (path_a, path_b) = (repo_a.display().to_string(), repo_b.display().to_string());
 
-    // Same-name repos get distinct worktrees
-    let path_a = repo_a.display().to_string();
-    let path_b = repo_b.display().to_string();
+    // Same-name repos isolated; Fault 02: worktree lane marker+.orig refused, clean lane passes despite dirty main
     let oa: serde_json::Value = serde_json::from_slice(
         &run_gp(
             &repo_a,
             &[
-                "open", "fix", "--repo", &path_a, "--tube", "surgical", "--json",
+                "open", "bad", "--repo", &path_a, "--tube", "surgical", "--json",
             ],
         )
         .stdout,
@@ -307,7 +334,7 @@ fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
         &run_gp(
             &repo_b,
             &[
-                "open", "fix", "--repo", &path_b, "--tube", "surgical", "--json",
+                "open", "bad", "--repo", &path_b, "--tube", "surgical", "--json",
             ],
         )
         .stdout,
@@ -318,62 +345,84 @@ fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
         PathBuf::from(ob["worktree"].as_str().unwrap()),
     );
     assert_ne!(wta, wtb);
-
-    // In-worktree gp stage (no --repo flag!)
-    let stg = run_gp(
-        &wta,
-        &["stage", "fix", "build", "--role", "builder", "--json"],
-    );
+    fs::write(wta.join("src/todo.rs"), concat!("// TO", "DO: bad\n")).unwrap();
+    fs::write(wta.join("src/todo.rs.orig"), "x\n").unwrap();
+    git_ok(&wta, &["add", "."]);
+    git_ok(&wta, &["commit", "-m", "bad commit"]);
     assert!(
-        stg.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stg.stderr)
-    );
-
-    // Kills M04, M05, M06: untracked & non-build ignored files block --remove-worktree even with --force; build caches pass
-    fs::write(wta.join(".gitignore"), ".env\ntarget/\nnode_modules/\n").unwrap();
-    git_ok(&wta, &["add", ".gitignore"]);
-    git_ok(&wta, &["commit", "-m", "ignore"]);
-    fs::write(wta.join("src/wip.rs"), "pub fn w() {}\n").unwrap();
-    assert!(
-        !run_gp(&wta, &["close", "fix", "--remove-worktree", "--force"])
+        !run_gp(&repo_a, &["close", "bad", "--repo", &path_a])
             .status
             .success()
     );
-    assert!(wta.join("src/wip.rs").is_file());
-    let board_open: serde_json::Value =
-        serde_json::from_slice(&run_gp(&wta, &["board", "--repo", &path_a, "--json"]).stdout)
-            .unwrap();
-    assert_eq!(board_open.as_array().unwrap().len(), 1);
-    fs::remove_file(wta.join("src/wip.rs")).unwrap();
 
-    // Squash-merge first so only ignored-file guard is under test: target/ + node_modules/ + .env refuses & lists ONLY .env
-    git_ok(&repo_a, &["merge", "--squash", "gp/fix"]);
-    git_ok(&repo_a, &["commit", "-m", "squash fix"]);
-    fs::create_dir_all(wta.join("target/debug")).unwrap();
-    fs::create_dir_all(wta.join("node_modules/pkg")).unwrap();
-    fs::write(wta.join("target/debug/app"), "bin\n").unwrap();
-    fs::write(wta.join("node_modules/pkg/index.js"), "export {};\n").unwrap();
-    fs::write(wta.join(".env"), "SECRET=1\n").unwrap();
-    let ign_refuse = run_gp(&wta, &["close", "fix", "--remove-worktree"]);
-    assert!(!ign_refuse.status.success());
-    let ign_err = String::from_utf8_lossy(&ign_refuse.stderr);
+    fs::write(repo_a.join("README.md.orig"), "main stray\n").unwrap();
+    let og: serde_json::Value = serde_json::from_slice(
+        &run_gp(
+            &repo_a,
+            &[
+                "open", "good", "--repo", &path_a, "--tube", "surgical", "--json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    let wtg = PathBuf::from(og["worktree"].as_str().unwrap());
+    fs::write(wtg.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+    git_ok(&wtg, &["add", "src/ok.rs"]);
+    git_ok(&wtg, &["commit", "-m", "ok"]);
+    // Kills R2-M1: unmerged commit ahead of main refuses --remove-worktree
     assert!(
-        ign_err.contains(".env")
-            && !ign_err.contains("target/")
-            && !ign_err.contains("node_modules/"),
-        "{ign_err}"
+        !run_gp(&wtg, &["close", "good", "--remove-worktree"])
+            .status
+            .success()
     );
-    assert!(wta.join(".env").is_file());
-    fs::remove_file(wta.join(".env")).unwrap();
 
-    // With only regenerable build caches left, squash-merged close --remove-worktree succeeds; kills M08 & M09
-    let expected_tree = git_out(&wta, &["rev-parse", "HEAD^{tree}"]);
+    // Fault 01 (build/docker/.env), Fault 06 (skip-worktree), Fault 05 (post-gate edit), R2-M2 (force dirty tree_sha)
+    fs::create_dir_all(wtg.join("build/docker")).unwrap();
+    fs::write(wtg.join(".gitignore"), ".env\ntarget/\nnode_modules/\n").unwrap();
+    fs::write(wtg.join("build/docker/Dockerfile"), "FROM scratch\n").unwrap();
+    git_ok(&wtg, &["add", "."]);
+    git_ok(&wtg, &["commit", "-m", "build dir"]);
+    git_ok(&repo_a, &["merge", "--squash", "gp/good"]);
+    git_ok(&repo_a, &["commit", "-m", "squash good"]);
+    fs::remove_file(repo_a.join("README.md.orig")).unwrap();
+
+    fs::create_dir_all(wtg.join("target/debug")).unwrap();
+    fs::write(wtg.join("target/debug/app"), "bin\n").unwrap();
+    fs::write(wtg.join("build/docker/.env"), "K=1\n").unwrap();
+    let r_env = run_gp(&wtg, &["close", "good", "--remove-worktree"]);
+    assert!(
+        !r_env.status.success()
+            && String::from_utf8_lossy(&r_env.stderr).contains("build/docker/.env")
+    );
+    assert!(wtg.join("build/docker/.env").is_file());
+    fs::remove_file(wtg.join("build/docker/.env")).unwrap();
+
+    git_ok(&wtg, &["update-index", "--skip-worktree", "src/ok.rs"]);
+    fs::write(wtg.join("src/ok.rs"), "pub fn ok() { /* local */ }\n").unwrap();
+    assert!(
+        !run_gp(&wtg, &["close", "good", "--remove-worktree"])
+            .status
+            .success()
+    );
+    git_ok(&wtg, &["update-index", "--no-skip-worktree", "src/ok.rs"]);
+    git_ok(&wtg, &["checkout", "--", "src/ok.rs"]);
+
+    // Fault 05: gate mutates file -> refused without --force
+    assert!(
+        !run_gp(&wtg, &["close", "good", "--gate", "echo x >> src/ok.rs"])
+            .status
+            .success()
+    );
+    git_ok(&wtg, &["checkout", "--", "src/ok.rs"]);
+
+    // Clean close + trash move + gp trash list/empty (kills R1-M08/M09)
+    let expected_tree = git_out(&wtg, &["rev-parse", "HEAD^{tree}"]);
     let ok_close = run_gp(
         &repo_a,
         &[
             "close",
-            "fix",
+            "good",
             "--repo",
             &path_a,
             "--gate",
@@ -390,56 +439,52 @@ fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
     let rec: serde_json::Value = serde_json::from_slice(&ok_close.stdout).unwrap();
     assert_eq!(rec["tree_sha"].as_str(), Some(expected_tree.as_str()));
     assert_ne!(rec["tree_sha"], rec["head_sha"]);
-    assert_eq!(rec["gate_status"].as_str(), Some("passed"));
-    assert!(!wta.exists());
-    let open_after: serde_json::Value =
-        serde_json::from_slice(&run_gp(&repo_a, &["board", "--repo", &path_a, "--json"]).stdout)
-            .unwrap();
-    assert_eq!(open_after.as_array().unwrap().len(), 0);
-    let all_after: serde_json::Value = serde_json::from_slice(
-        &run_gp(&repo_a, &["board", "--repo", &path_a, "--all", "--json"]).stdout,
+    assert!(!wtg.exists());
+    assert!(PathBuf::from(rec["trashed_to"].as_str().unwrap()).is_dir());
+    let tl: serde_json::Value =
+        serde_json::from_slice(&run_gp(&repo_a, &["trash", "list", "--json"]).stdout).unwrap();
+    assert_eq!(tl.as_array().unwrap().len(), 1);
+    let te: serde_json::Value =
+        serde_json::from_slice(&run_gp(&repo_a, &["trash", "empty", "--json"]).stdout).unwrap();
+    assert_eq!(te["removed"].as_u64(), Some(1));
+
+    // Kills R2-M2 (force dirty tree_sha != HEAD^{tree}), R2-M3 (exit 126 -> unavailable), R2-M4 (signal -> failed + 137)
+    fs::write(wtb.join("src/b.rs"), "pub fn dirty() {}\n").unwrap();
+    let head_tree_b = git_out(&wtb, &["rev-parse", "HEAD^{tree}"]);
+    let c126: serde_json::Value = serde_json::from_slice(
+        &run_gp(
+            &repo_b,
+            &[
+                "close", "bad", "--repo", &path_b, "--gate", "exit 126", "--force", "--json",
+            ],
+        )
+        .stdout,
     )
     .unwrap();
-    assert_eq!(all_after[0]["status"].as_str(), Some("closed"));
-    // Re-close without --force refused
-    assert!(
-        !run_gp(&repo_a, &["close", "fix", "--repo", &path_a])
-            .status
-            .success()
-    );
+    assert_eq!(c126["dirty"].as_bool(), Some(true));
+    assert_ne!(c126["tree_sha"].as_str(), Some(head_tree_b.as_str()));
+    assert_eq!(c126["gate_status"].as_str(), Some("unavailable"));
+    let csig: serde_json::Value = serde_json::from_slice(
+        &run_gp(
+            &repo_b,
+            &[
+                "close",
+                "bad",
+                "--repo",
+                &path_b,
+                "--gate",
+                "kill -KILL $$",
+                "--force",
+                "--json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(csig["gate_status"].as_str(), Some("failed"));
+    assert_eq!(csig["gate_exit"].as_i64(), Some(137));
 
-    // Signal 137 & unavailable 127 recorded accurately
-    let sig_c = run_gp(
-        &repo_b,
-        &[
-            "close",
-            "fix",
-            "--repo",
-            &path_b,
-            "--gate",
-            "kill -KILL $$",
-            "--force",
-            "--json",
-        ],
-    );
-    assert!(sig_c.status.success());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&sig_c.stdout).unwrap()["gate_exit"].as_i64(),
-        Some(137)
-    );
-    let unavail = run_gp(
-        &repo_b,
-        &[
-            "close", "fix", "--repo", &path_b, "--gate", "exit 127", "--force", "--json",
-        ],
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&unavail.stdout).unwrap()["gate_status"]
-            .as_str(),
-        Some("unavailable")
-    );
-
-    // Kills M10: Tier-0 `discovery` tube refuses BOTH renamed code and untracked code
+    // Kills R1-M10 (discovery read-only) & Q1 (cannot launder open tube without --force)
     let od: serde_json::Value = serde_json::from_slice(
         &run_gp(
             &repo_b,
@@ -457,6 +502,14 @@ fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
     )
     .unwrap();
     let wtd = PathBuf::from(od["worktree"].as_str().unwrap());
+    assert!(
+        !run_gp(
+            &repo_b,
+            &["open", "disc", "--repo", &path_b, "--tube", "surgical"]
+        )
+        .status
+        .success()
+    );
     fs::create_dir_all(wtd.join("docs")).unwrap();
     git_ok(&wtd, &["mv", "src/lib.rs", "docs/lib.rs"]);
     git_ok(&wtd, &["commit", "-m", "mv"]);
@@ -465,13 +518,36 @@ fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
             .status
             .success()
     );
-    git_ok(&wtd, &["reset", "--hard", "HEAD~1"]);
-    fs::write(wtd.join("src/untracked.rs"), "pub fn u() {}\n").unwrap();
+
+    // Fault 08: bare repo (proj/.git) + worktree (proj/main) hygiene & in-place close succeed
+    let bare_proj = tmp.path().join("proj");
+    fs::create_dir_all(&bare_proj).unwrap();
+    git_ok(
+        &bare_proj,
+        &[
+            "clone",
+            "--bare",
+            &path_b,
+            &bare_proj.join(".git").display().to_string(),
+        ],
+    );
+    git_ok(
+        &bare_proj.join(".git"),
+        &[
+            "worktree",
+            "add",
+            &bare_proj.join("main").display().to_string(),
+            "main",
+        ],
+    );
+    let bm = bare_proj.join("main");
+    assert!(run_gp(&bm, &["hygiene"]).status.success());
     assert!(
-        !run_gp(&repo_b, &["close", "disc", "--repo", &path_b])
+        run_gp(&bm, &["open", "ip", "--in-place", "--tube", "surgical"])
             .status
             .success()
     );
+    assert!(run_gp(&bm, &["close", "ip"]).status.success());
 }
 
 #[test]
@@ -497,7 +573,6 @@ fn imbue_exec_in_real_pty_preserves_tty_exit_code_and_relative_paths() {
     .unwrap();
     fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Kills M07 (non-zero exit 42) and Fault 19 (relative --cwd + --bundle-out)
     let driver = r#"
 import os, pty, select, sys
 gp_bin, parent, state, bin_dir = sys.argv[1:5]
