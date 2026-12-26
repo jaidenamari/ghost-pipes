@@ -87,13 +87,9 @@ pub fn utc_now_iso() -> String {
         doy - (153 * mp + 2) / 5 + 1,
         if mp < 10 { mp + 3 } else { mp - 9 },
     );
-    let (yr, r) = (yoe + era * 400 + i64::from(mon <= 2), secs % 86_400);
-    format!(
-        "{yr:04}-{mon:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        r / 3600,
-        (r % 3600) / 60,
-        r % 60
-    )
+    let (yr, rem) = (yoe + era * 400 + i64::from(mon <= 2), secs % 86_400);
+    let (hr, mn, sc) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    format!("{yr:04}-{mon:02}-{day:02}T{hr:02}:{mn:02}:{sc:02}Z")
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -120,8 +116,6 @@ pub fn repo_root(dir: &Path) -> Result<PathBuf, String> {
 #[must_use]
 pub fn repo_key(root: &Path) -> (String, String) {
     let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
-    (
-        name.into(),
-        format!("{name}--{}", fnv1a_hex8(&root.to_string_lossy())),
-    )
+    let hash = fnv1a_hex8(&root.to_string_lossy());
+    (name.into(), format!("{name}--{hash}"))
 }

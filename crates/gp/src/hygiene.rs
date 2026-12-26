@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{git, git_ok, has_ext, repo_root};
 
+const NARRATION: &[&str] = &[
+    "previously,",
+    "previously ",
+    "used to ",
+    "now uses",
+    "no longer",
+    "added for",
+];
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiffMass {
     pub files_changed: usize,
@@ -143,7 +152,7 @@ pub fn scan_unified_diff(diff: &str, findings: &mut Vec<String>) {
                 ));
             }
             let lc = c.to_ascii_lowercase();
-            if lc.contains("previously,") || lc.contains("previously ") || lc.contains("used to ") {
+            if NARRATION.iter().any(|p| lc.contains(p)) {
                 findings.push(format!(
                     "{file}: changelog narration comment: {}",
                     added.trim()
@@ -178,7 +187,7 @@ fn extract_comment(line: &str) -> Option<&str> {
         } else if c == b'"' && !sq {
             dq = !dq;
         } else if !sq && !dq {
-            if line[i..].starts_with("//") || line[i..].starts_with("/*") {
+            if b[i..].starts_with(b"//") || b[i..].starts_with(b"/*") {
                 return Some(&line[i + 2..]);
             }
             if c == b'#' && i > 0 && b[i - 1].is_ascii_whitespace() {

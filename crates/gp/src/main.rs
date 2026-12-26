@@ -5,53 +5,53 @@ use std::process::ExitCode;
 use clap::{ArgAction, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 
-use gp::board::{CloseArgs, OpenArgs, close_lane, list_board, open_lane, short_sha};
+use gp::board::{
+    CloseArgs, OpenArgs, StageArgs, close_lane, list_board, open_lane, short_sha, stage_lane,
+};
 use gp::hygiene::run_hygiene;
 use gp::resolve_gp_home;
 use gp::workflows::{
-    CATALOG, Harness, WorkflowOpts, diff_paths, exec_in_place, parse_workflow_csv, path_floors,
-    prepare_imbue, resolve_workflows,
+    CATALOG, Harness, Role, TUBES, WorkflowOpts, diff_paths, exec_in_place, parse_workflow_csv,
+    path_floors, prepare_imbue, recommended_tube, resolve_tube_workflows,
 };
 
 const SKILL_GUIDE: &str = "\
-# Ghost Pipes (`gp`) — Workflow Shelf & Switchboard
+# Ghost Pipes (`gp`) — Workflow Shelf, Control Tubes & Exit Lock
 
-Resolve composable workflows, imbue harnesses in-place, manage isolated worktrees, and check diff hygiene.
-
-## Workflows
-- `direct`              Universal baseline/WORKER.md laws only
-- `proptest-praxis`     Refinement models and stateful property tests
-- `mutation-challenger` Semantic probes for mutation adequacy
-- `root-and-branch`     Upslope defect tracing and sibling closure
-- `write-plans`         Cold-executor plans with causal links
-- `ui-validate`         Isolated headless --mute-audio browser checks
-- `real-boundary`       Real PTY, OS userland, service & window checks
+## Six Named Control Tubes (`--tube <name>`)
+- `design`     (00 Tier-0 Read-Only)   write-plans | intake -> design -> human-gate -> spec
+- `discovery`  (01 Tier-0 Read-Only)   write-plans | intake -> scout -> verify -> report
+- `surgical`   (02 Tier-1 Fast Loop)   root-and-branch (+floors) | intake -> oracle -> build -> verify
+- `ui`         (03 Visual Fidelity)    ui-validate (+floors) | intake -> mock -> human-gate -> oracle -> build -> verify
+- `core`       (04 Property/Falsifier) write-plans,proptest-praxis,mutation-challenger,root-and-branch (+floors)
+                                       roles (--role): author/spec | oracle | builder | critic
+- `migration`  (05 Schema Round-Trip)  real-boundary,root-and-branch (+floors) | intake -> generate -> apply -> roundtrip -> sync
 
 ## Monotonic Path-Floor Rules (override with --exact)
-- UI (`*.html|css|scss|tsx|jsx`, `*/page|site|theme/*`) -> adds `ui-validate`
-- Boundary (`*.service`, `*cloud-init*`, `deploy/*`, `*Dockerfile*`, `*compose*.y[a]ml`, `*pty*`) -> adds `real-boundary`
+- Migration (`migrations/`, `*.sql`, `prisma/schema.*`, `*migration*`) -> `real-boundary` (tube: `migration`)
+- UI (`*.html|css|scss|tsx|jsx`, `*/page|site|theme/*`) -> `ui-validate` (tube: `ui`)
+- Boundary (`*.service`, `*cloud-init*`, `deploy/*`, `*Dockerfile*`, `*compose*.y[a]ml`, `*pty*`) -> `real-boundary`
 
 ## Commands
-- `gp workflows [--for <path>...] [--diff <rev>] [--json]`
-- `gp imbue --harness <omp|agy|claude|codex> [--workflow <csv>] [--for <path>...]`
-  `         [--cwd <dir>] [--model <m>] [--effort <e>] [--task <text>] [--bundle-out <path>] [--exact] [--print-argv] [--json]`
-  Compiles `BUNDLE.md` (absolute reference paths) and execs in-place preserving foreground TTY.
-- `gp open <lane> [--repo <dir>] [--branch <name>] [--workflow <csv>] [--for <path>...]`
-  `        [--harness <h>] [--model <m>] [--effort <e>] [--goal <text>] [--in-place] [--exact] [--json]`
-  Creates/reuses `~/.gp/worktrees/<repo>/<lane>`, writes `lane.json` + `BUNDLE.md`.
+- `gp workflows [--tube <t>] [--role <r>] [--for <path>...] [--diff <rev>] [--exact] [--json]`
+- `gp imbue --harness <omp|agy|claude|codex> [--tube <t>] [--role <author|oracle|builder|critic>]`
+  `         [--workflow <csv>] [--for <path>...] [--cwd <dir>] [--model <m>] [--effort <e>]`
+  `         [--task <text>] [--bundle-out <path>] [--exact] [--print-argv] [--json]`
+- `gp open <lane> [--repo <dir>] [--branch <name>] [--tube <t>] [--role <r>] [--workflow <csv>]`
+  `        [--for <path>...] [--harness <h>] [--goal <text>] [--in-place] [--exact] [--json]`
+- `gp stage <lane> <stage> [--repo <dir>] [--role <r>] [--note <text>] [--json]`
 - `gp board [--repo <dir>] [--all] [--json]`
-  Lists open (or all) lanes with `base..head` and live `src/test` line deltas.
 - `gp close <lane> [--repo <dir>] [--gate <cmd>] [--remove-worktree] [--force] [--json]`
-  Runs hygiene + optional gate, writes `receipt.json`; removes worktree only when clean & merged.
+  Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`) and refuses
+  unhealthy diffs, failed gates, read-only code edits, or dirty/unmerged worktrees unless `--force`.
 - `gp hygiene [--repo <dir>] [--base <rev>] [--strict-mass] [--json]`
-  Checks `CLAUDE.md == @AGENTS.md`, bare TODOs, changelog comments, test sleep-polls, scratch files, and test/src mass.
 ";
 
 #[derive(Debug, Parser)]
 #[command(
     name = "gp",
     version,
-    about = "Ghost Pipes workflow shelf, switchboard, and CLI imbuer"
+    about = "Ghost Pipes workflow shelf, control tubes, switchboard & imbuer"
 )]
 struct Cli {
     #[arg(long)]
@@ -64,10 +64,16 @@ struct Cli {
 enum Commands {
     Skill,
     Workflows {
+        #[arg(long)]
+        tube: Option<String>,
+        #[arg(long, value_enum)]
+        role: Option<Role>,
         #[arg(long = "for", num_args = 1.., action = ArgAction::Append)]
         for_paths: Vec<String>,
         #[arg(long)]
         diff: Option<String>,
+        #[arg(long)]
+        exact: bool,
         #[arg(long)]
         json: bool,
     },
@@ -88,6 +94,7 @@ enum Commands {
         json: bool,
     },
     Open(Box<OpenArgs>),
+    Stage(StageArgs),
     Board {
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -130,8 +137,10 @@ fn main() -> ExitCode {
 }
 
 fn out_json<T: Serialize>(v: &T) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(v).map_err(|e| format!("json: {e}"))?;
-    println!("{text}");
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).map_err(|e| format!("json: {e}"))?
+    );
     Ok(())
 }
 
@@ -143,8 +152,11 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Workflows {
+            tube,
+            role,
             for_paths,
             diff,
+            exact,
             json,
         } => {
             let mut paths = for_paths;
@@ -152,23 +164,34 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 let cwd = env::current_dir().map_err(|e| format!("cwd: {e}"))?;
                 paths.extend(diff_paths(&cwd, rev)?);
             }
-            let floors = path_floors(&paths);
-            let resolved = resolve_workflows(&[], &paths, false)?;
+            let (floors, rec_tube) = (path_floors(&paths), recommended_tube(&paths));
+            let (active_tube, resolved) =
+                resolve_tube_workflows(tube.as_deref(), role, &[], &paths, exact)?;
             if json {
                 let avail: Vec<_> = CATALOG
                     .iter()
                     .map(|(n, s)| serde_json::json!({"name": n, "summary": s}))
                     .collect();
-                let obj = serde_json::json!({
-                    "available": avail, "paths": paths, "floors": floors, "resolved": resolved
-                });
-                out_json(&obj)?;
+                out_json(&serde_json::json!({
+                    "tubes": TUBES, "available": avail, "paths": paths, "floors": floors,
+                    "recommended_tube": rec_tube, "tube": active_tube, "role": role, "resolved": resolved
+                }))?;
             } else {
-                for (name, summary) in CATALOG {
-                    println!("{name:<22} {summary}");
+                for t in TUBES {
+                    println!(
+                        "tube {} {:<12} {:<28} [{}]",
+                        t.code, t.name, t.tier, t.skills
+                    );
                 }
-                if !paths.is_empty() {
-                    println!("\nresolved: {}", resolved.join(", "));
+                println!();
+                for (n, s) in CATALOG {
+                    println!("{n:<22} {s}");
+                }
+                if !paths.is_empty() || tube.is_some() {
+                    println!(
+                        "\nrecommended_tube: {rec_tube}  resolved: {}",
+                        resolved.join(", ")
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -187,7 +210,13 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 None => env::current_dir().map_err(|e| format!("cwd: {e}"))?,
             };
             let explicit = parse_workflow_csv(&wf.workflows);
-            let resolved = resolve_workflows(&explicit, &wf.for_paths, wf.exact)?;
+            let resolved = resolve_tube_workflows(
+                wf.tube.as_deref(),
+                wf.role,
+                &explicit,
+                &wf.for_paths,
+                wf.exact,
+            )?;
             let plan = prepare_imbue(
                 &home,
                 harness,
@@ -204,19 +233,38 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Open(args) => {
-            let rec = open_lane(&home, &args)?;
-            if args.json {
-                out_json(&rec)?;
+        Commands::Open(a) => {
+            let r = open_lane(&home, &a)?;
+            if a.json {
+                out_json(&r)?;
             } else {
-                let wfs = rec.meta.workflows.join(",");
+                let t = r.meta.tube.as_deref().unwrap_or("-");
                 println!(
-                    "opened {}  branch={}  workflows={}  worktree={}",
-                    rec.meta.lane, rec.meta.branch, wfs, rec.worktree
+                    "opened {}  tube={t}  stage={}  branch={}  workflows={}  worktree={}",
+                    r.meta.lane,
+                    r.meta.stage,
+                    r.meta.branch,
+                    r.meta.workflows.join(","),
+                    r.worktree
                 );
-                if let Some(ref argv) = rec.argv {
+                if let Some(ref argv) = r.argv {
                     println!("argv: {}", argv.join(" "));
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Stage(a) => {
+            let st = stage_lane(&a)?;
+            if a.json {
+                out_json(&st)?;
+            } else {
+                println!(
+                    "staged {} -> {}  tree={}  role={}",
+                    a.lane,
+                    st.stage,
+                    short_sha(&st.tree_sha),
+                    st.role.map_or("-", Role::as_str)
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -228,8 +276,8 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 println!("no lanes");
             } else {
                 println!(
-                    "{:<16} {:<16} {:<18} {:<24} {:<7} {:<16} {:<18} STATUS",
-                    "LANE", "REPO", "BRANCH", "WORKFLOWS", "HARNESS", "REV", "SRC/TEST"
+                    "{:<14} {:<12} {:<10} {:<10} {:<16} {:<7} {:<16} {:<16} STATUS",
+                    "LANE", "REPO", "TUBE", "STAGE", "BRANCH", "HARNESS", "REV", "SRC/TEST"
                 );
                 for row in rows {
                     let rs = Path::new(&row.meta.repo)
@@ -242,43 +290,50 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                         short_sha(&row.head_sha)
                     );
                     let m = &row.mass;
-                    let delta = format!(
+                    let d = format!(
                         "+{}/-{} +{}/-{}",
                         m.src_added, m.src_deleted, m.test_added, m.test_deleted
                     );
+                    let t = row.meta.tube.as_deref().unwrap_or("-");
                     let h = row.meta.harness.map_or("-", Harness::as_str);
-                    let wfs = row.meta.workflows.join(",");
                     println!(
-                        "{:<16} {:<16} {:<18} {:<24} {:<7} {:<16} {:<18} {}",
-                        row.meta.lane, rs, row.meta.branch, wfs, h, rev, delta, row.status
+                        "{:<14} {:<12} {:<10} {:<10} {:<16} {:<7} {:<16} {:<16} {}",
+                        row.meta.lane,
+                        rs,
+                        t,
+                        row.meta.stage,
+                        row.meta.branch,
+                        h,
+                        rev,
+                        d,
+                        row.status
                     );
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Close(args) => {
-            let rec = close_lane(&args)?;
-            if args.json {
-                out_json(&rec)?;
+        Commands::Close(a) => {
+            let r = close_lane(&a)?;
+            if a.json {
+                out_json(&r)?;
             } else {
-                let gate = rec
-                    .gate_exit
-                    .map_or_else(String::new, |c| format!("  gate_exit={c}"));
-                let ok = if rec.hygiene_ok { "ok" } else { "fail" };
                 let rev = format!(
                     "{}..{}",
-                    short_sha(&rec.meta.base_sha),
-                    short_sha(&rec.head_sha)
+                    short_sha(&r.meta.base_sha),
+                    short_sha(&r.head_sha)
                 );
-                let m = &rec.mass;
+                let m = &r.mass;
                 println!(
-                    "closed {}  {rev}  files={}  src=+{}/-{}  test=+{}/-{}  hygiene={ok}{gate}",
-                    rec.meta.lane,
+                    "closed {}  {rev}  tree={}  files={}  src=+{}/-{}  test=+{}/-{}  hygiene={}  gate={}",
+                    r.meta.lane,
+                    short_sha(&r.tree_sha),
                     m.files_changed,
                     m.src_added,
                     m.src_deleted,
                     m.test_added,
-                    m.test_deleted
+                    m.test_deleted,
+                    if r.hygiene_ok { "ok" } else { "fail" },
+                    r.gate_status
                 );
             }
             Ok(ExitCode::SUCCESS)
@@ -293,10 +348,10 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             if json {
                 out_json(&rep)?;
             } else {
-                let ok = if rep.ok { "ok" } else { "fail" };
                 let m = &rep.mass;
                 println!(
-                    "hygiene: {ok}  files={}  src=+{}/-{}  test=+{}/-{}  ratio={:.2}",
+                    "hygiene: {}  files={}  src=+{}/-{}  test=+{}/-{}  ratio={:.2}",
+                    if rep.ok { "ok" } else { "fail" },
                     m.files_changed,
                     m.src_added,
                     m.src_deleted,

@@ -28,6 +28,107 @@ impl Harness {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    #[value(alias = "spec")]
+    Author,
+    Oracle,
+    Builder,
+    Critic,
+}
+
+impl Role {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Author => "author",
+            Self::Oracle => "oracle",
+            Self::Builder => "builder",
+            Self::Critic => "critic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct TubeSpec {
+    pub code: &'static str,
+    pub name: &'static str,
+    pub tier: &'static str,
+    pub read_only_code: bool,
+    pub skills: &'static str,
+    pub stages: &'static str,
+}
+
+const fn t(
+    code: &'static str,
+    name: &'static str,
+    tier: &'static str,
+    read_only_code: bool,
+    skills: &'static str,
+    stages: &'static str,
+) -> TubeSpec {
+    TubeSpec {
+        code,
+        name,
+        tier,
+        read_only_code,
+        skills,
+        stages,
+    }
+}
+
+pub const TUBES: &[TubeSpec] = &[
+    t(
+        "00",
+        "design",
+        "Tier-0 Read-Only",
+        true,
+        "write-plans",
+        "intake->design->human-gate->spec",
+    ),
+    t(
+        "01",
+        "discovery",
+        "Tier-0 Read-Only",
+        true,
+        "write-plans",
+        "intake->scout->verify->report",
+    ),
+    t(
+        "02",
+        "surgical",
+        "Tier-1 Fast Loop",
+        false,
+        "root-and-branch",
+        "intake->oracle->build->verify",
+    ),
+    t(
+        "03",
+        "ui",
+        "Visual Fidelity",
+        false,
+        "ui-validate",
+        "intake->mock->human-gate->oracle->build->verify",
+    ),
+    t(
+        "04",
+        "core",
+        "Property & Falsifier Swarms",
+        false,
+        "write-plans,proptest-praxis,mutation-challenger,root-and-branch",
+        "intake->spec->oracle->build->verify->critic",
+    ),
+    t(
+        "05",
+        "migration",
+        "Schema & Round-Trip",
+        false,
+        "real-boundary,root-and-branch",
+        "intake->generate->apply->roundtrip->sync",
+    ),
+];
+
 pub const CATALOG: &[(&str, &str)] = &[
     ("direct", "Universal baseline/WORKER.md laws only"),
     (
@@ -55,6 +156,10 @@ pub const CATALOG: &[(&str, &str)] = &[
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct WorkflowOpts {
+    #[arg(long)]
+    pub tube: Option<String>,
+    #[arg(long, value_enum)]
+    pub role: Option<Role>,
     #[arg(long = "workflow", action = ArgAction::Append)]
     pub workflows: Vec<String>,
     #[arg(long = "for", num_args = 1.., action = ArgAction::Append)]
@@ -71,9 +176,16 @@ pub struct WorkflowOpts {
 pub struct ImbuePlan {
     pub cwd: PathBuf,
     pub harness: Harness,
+    pub tube: Option<String>,
+    pub role: Option<Role>,
     pub workflows: Vec<String>,
     pub bundle_path: PathBuf,
     pub argv: Vec<String>,
+}
+
+#[must_use]
+pub fn find_tube(name: &str) -> Option<&'static TubeSpec> {
+    TUBES.iter().find(|spec| spec.name == name)
 }
 
 #[must_use]
@@ -113,6 +225,17 @@ pub fn is_ui_path(path: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_migration_path(path: &str) -> bool {
+    let lc = path.replace('\\', "/").to_ascii_lowercase();
+    let file = lc.rsplit('/').next().unwrap_or(&lc);
+    lc.starts_with("migrations/")
+        || lc.contains("/migrations/")
+        || has_ext(file, &["sql"])
+        || lc.contains("prisma/schema.")
+        || lc.contains("migration")
+}
+
+#[must_use]
 pub fn is_boundary_path(path: &str) -> bool {
     let lc = path.replace('\\', "/").to_ascii_lowercase();
     let file = lc.rsplit('/').next().unwrap_or(&lc);
@@ -132,10 +255,108 @@ pub fn path_floors(paths: &[String]) -> Vec<String> {
     if paths.iter().any(|p| is_ui_path(p)) {
         floors.push("ui-validate".into());
     }
-    if paths.iter().any(|p| is_boundary_path(p)) {
+    if paths
+        .iter()
+        .any(|p| is_boundary_path(p) || is_migration_path(p))
+    {
         floors.push("real-boundary".into());
     }
     floors
+}
+
+#[must_use]
+pub fn recommended_tube(paths: &[String]) -> &'static str {
+    if paths.iter().any(|p| is_migration_path(p)) {
+        return "migration";
+    }
+    let is_core = |p: &str| {
+        is_boundary_path(p)
+            || p.replace('\\', "/")
+                .to_ascii_lowercase()
+                .split('/')
+                .any(|s| {
+                    matches!(
+                        s,
+                        "core" | "engine" | "codec" | "parser" | "protocol" | "runtime" | "storage"
+                    )
+                })
+    };
+    if paths.iter().any(|p| is_core(p)) {
+        return "core";
+    }
+    if paths.iter().any(|p| is_ui_path(p)) {
+        return "ui";
+    }
+    "surgical"
+}
+
+fn expand_tube(spec: &TubeSpec, role: Option<Role>) -> (&'static str, bool) {
+    if spec.name == "core"
+        && let Some(r) = role
+    {
+        return match r {
+            Role::Author => ("write-plans", false),
+            Role::Oracle => ("proptest-praxis", false),
+            Role::Builder => ("proptest-praxis,root-and-branch", true),
+            Role::Critic => ("mutation-challenger", true),
+        };
+    }
+    (spec.skills, !spec.read_only_code)
+}
+
+pub fn resolve_tube_workflows(
+    tube_name: Option<&str>,
+    role: Option<Role>,
+    explicit: &[String],
+    paths: &[String],
+    exact: bool,
+) -> Result<(Option<String>, Vec<String>), String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_uniq = |s: &str| {
+        if !out.iter().any(|x| x == s) {
+            out.push(s.into());
+        }
+    };
+    let (mut allow_floors, mut active_tube) = (!exact, None);
+
+    if let Some(tn) = tube_name {
+        let spec = find_tube(tn).ok_or_else(|| format!("unknown tube '{tn}'"))?;
+        active_tube = Some(spec.name.into());
+        let (csv, fl_ok) = expand_tube(spec, role);
+        for s in csv.split(',') {
+            push_uniq(s);
+        }
+        allow_floors = allow_floors && fl_ok;
+    }
+    for item in explicit {
+        if let Some(spec) = find_tube(item) {
+            if active_tube.is_none() {
+                active_tube = Some(spec.name.into());
+            }
+            let (csv, fl_ok) = expand_tube(spec, role);
+            for s in csv.split(',') {
+                push_uniq(s);
+            }
+            if spec.read_only_code && explicit.len() == 1 && tube_name.is_none() {
+                allow_floors = allow_floors && fl_ok;
+            }
+        } else if CATALOG.iter().any(|(n, _)| n == item) {
+            if exact || item != "direct" {
+                push_uniq(item);
+            }
+        } else {
+            return Err(format!("unknown workflow or tube '{item}'"));
+        }
+    }
+    if allow_floors {
+        for fl in path_floors(paths) {
+            push_uniq(&fl);
+        }
+    }
+    if out.is_empty() {
+        out.push("direct".into());
+    }
+    Ok((active_tube, out))
 }
 
 pub fn resolve_workflows(
@@ -143,28 +364,7 @@ pub fn resolve_workflows(
     paths: &[String],
     exact: bool,
 ) -> Result<Vec<String>, String> {
-    for wf in explicit {
-        if !CATALOG.iter().any(|(n, _)| n == wf) {
-            return Err(format!("unknown workflow '{wf}'"));
-        }
-    }
-    let mut out = Vec::new();
-    for wf in explicit {
-        if (exact || wf != "direct") && !out.contains(wf) {
-            out.push(wf.clone());
-        }
-    }
-    if !exact {
-        for fl in path_floors(paths) {
-            if !out.contains(&fl) {
-                out.push(fl);
-            }
-        }
-    }
-    if out.is_empty() {
-        out.push("direct".into());
-    }
-    Ok(out)
+    resolve_tube_workflows(None, None, explicit, paths, exact).map(|(_, wf)| wf)
 }
 
 #[must_use]
@@ -213,12 +413,13 @@ pub fn compile_bundle(gp_home: &Path, workflows: &[String]) -> Result<String, St
 pub fn prepare_imbue(
     gp_home: &Path,
     harness: Harness,
-    workflows: &[String],
+    resolved: &(Option<String>, Vec<String>),
     cwd: &Path,
     wf_opts: &WorkflowOpts,
     task: Option<&str>,
     bundle_out: Option<&Path>,
 ) -> Result<ImbuePlan, String> {
+    let (tube, workflows) = (&resolved.0, &resolved.1);
     let bundle = compile_bundle(gp_home, workflows)?;
     let bundle_path = if let Some(p) = bundle_out {
         p.to_path_buf()
@@ -229,11 +430,9 @@ pub fn prepare_imbue(
             .join(format!("{}.md", fnv1a_hex8(&key)))
     };
     atomic_write(&bundle_path, bundle.as_bytes())?;
-    let (bstr, sdir, cwd_s) = (
-        bundle_path.display().to_string(),
-        gp_home.join("skills").display().to_string(),
-        cwd.display().to_string(),
-    );
+    let bstr = bundle_path.display().to_string();
+    let sdir = gp_home.join("skills").display().to_string();
+    let cwd_s = cwd.display().to_string();
     let (m, e) = (wf_opts.model.as_deref(), wf_opts.effort.as_deref());
     let inline = || {
         let head = format!("# Ghost Pipes Bundle ({bstr})\n\n{}", bundle.trim_end());
@@ -303,7 +502,9 @@ pub fn prepare_imbue(
     Ok(ImbuePlan {
         cwd: cwd.to_path_buf(),
         harness,
-        workflows: workflows.to_vec(),
+        tube: tube.clone(),
+        role: wf_opts.role,
+        workflows: workflows.clone(),
         bundle_path,
         argv: v,
     })

@@ -7,11 +7,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::hygiene::{DiffMass, compute_numstat, run_hygiene};
 use crate::workflows::{
-    Harness, WorkflowOpts, compile_bundle, parse_workflow_csv, prepare_imbue, resolve_workflows,
+    Harness, Role, WorkflowOpts, compile_bundle, diff_paths, find_tube, parse_workflow_csv,
+    prepare_imbue, resolve_tube_workflows,
 };
 use crate::{
-    atomic_write, git, git_ok, gp_state_dir, repo_key, repo_root, utc_now_iso, write_json,
+    atomic_write, git, git_ok, gp_state_dir, has_ext, repo_key, repo_root, utc_now_iso, write_json,
 };
+
+fn default_stage() -> String {
+    "intake".into()
+}
 
 #[derive(Debug, Clone, Args)]
 pub struct OpenArgs {
@@ -33,6 +38,20 @@ pub struct OpenArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct StageArgs {
+    pub lane: String,
+    pub stage: String,
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    #[arg(long, value_enum)]
+    pub role: Option<Role>,
+    #[arg(long)]
+    pub note: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct CloseArgs {
     pub lane: String,
     #[arg(long, default_value = ".")]
@@ -48,10 +67,25 @@ pub struct CloseArgs {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageStamp {
+    pub stage: String,
+    pub role: Option<Role>,
+    pub tree_sha: String,
+    pub at: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaneMeta {
     pub lane: String,
     pub repo: String,
     pub branch: String,
+    #[serde(default)]
+    pub tube: Option<String>,
+    #[serde(default)]
+    pub role: Option<Role>,
+    #[serde(default = "default_stage")]
+    pub stage: String,
     pub workflows: Vec<String>,
     pub harness: Option<Harness>,
     pub base_sha: String,
@@ -69,6 +103,8 @@ pub struct LaneRecord {
     pub status: String,
     pub opened_at: String,
     pub closed_at: Option<String>,
+    #[serde(default)]
+    pub transitions: Vec<StageStamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,22 +122,24 @@ pub struct CloseReceipt {
     #[serde(flatten)]
     pub meta: LaneMeta,
     pub head_sha: String,
+    pub tree_sha: String,
     #[serde(flatten)]
     pub mass: DiffMass,
     pub hygiene_ok: bool,
     pub hygiene_findings: Vec<String>,
     pub gate_cmd: Option<String>,
+    pub gate_status: String,
     pub gate_exit: Option<i32>,
     pub closed_at: String,
 }
 
-fn validate_lane(lane: &str) -> Result<(), String> {
-    let ok = !lane.is_empty()
-        && lane
+fn validate_ident(val: &str, kind: &str) -> Result<(), String> {
+    let ok = !val.is_empty()
+        && val
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
     ok.then_some(())
-        .ok_or_else(|| format!("invalid lane '{lane}'"))
+        .ok_or_else(|| format!("invalid {kind} '{val}'"))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
@@ -109,8 +147,17 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
+#[must_use]
+pub fn is_doc_path(path: &str) -> bool {
+    let lc = path.replace('\\', "/").to_ascii_lowercase();
+    has_ext(&lc, &["md", "html", "png", "svg"])
+        || ["docs/", "specs/", "notes/", "research/"]
+            .iter()
+            .any(|p| lc.starts_with(p))
+}
+
 pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> {
-    validate_lane(&opts.lane)?;
+    validate_ident(&opts.lane, "lane")?;
     let root = repo_root(&opts.repo)?;
     let (repo_name, rkey) = repo_key(&root);
     let state = gp_state_dir()?;
@@ -154,28 +201,36 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
     let prev = read_json::<LaneRecord>(&ldir.join("lane.json"))
         .ok()
         .filter(|p| p.status == "open");
-    let base_sha = match prev {
-        Some(p) => p.meta.base_sha,
-        None => git(&wt, &["rev-parse", "HEAD"])?.trim().into(),
+    let (base_sha, cur_stage, transitions) = match prev {
+        Some(p) => (p.meta.base_sha, p.meta.stage, p.transitions),
+        None => (
+            git(&wt, &["rev-parse", "HEAD"])?.trim().into(),
+            default_stage(),
+            Vec::new(),
+        ),
     };
     let explicit = parse_workflow_csv(&opts.wf.workflows);
-    let workflows = resolve_workflows(&explicit, &opts.wf.for_paths, opts.wf.exact)?;
+    let resolved = resolve_tube_workflows(
+        opts.wf.tube.as_deref(),
+        opts.wf.role,
+        &explicit,
+        &opts.wf.for_paths,
+        opts.wf.exact,
+    )?;
     let bpath = ldir.join("BUNDLE.md");
     let argv = if let Some(h) = opts.harness {
-        Some(
-            prepare_imbue(
-                gp_home,
-                h,
-                &workflows,
-                &wt,
-                &opts.wf,
-                opts.goal.as_deref(),
-                Some(&bpath),
-            )?
-            .argv,
-        )
+        let plan = prepare_imbue(
+            gp_home,
+            h,
+            &resolved,
+            &wt,
+            &opts.wf,
+            opts.goal.as_deref(),
+            Some(&bpath),
+        )?;
+        Some(plan.argv)
     } else {
-        atomic_write(&bpath, compile_bundle(gp_home, &workflows)?.as_bytes())?;
+        atomic_write(&bpath, compile_bundle(gp_home, &resolved.1)?.as_bytes())?;
         None
     };
 
@@ -183,7 +238,10 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
         lane: opts.lane.clone(),
         repo: root.display().to_string(),
         branch,
-        workflows,
+        tube: resolved.0,
+        role: opts.wf.role,
+        stage: cur_stage,
+        workflows: resolved.1,
         harness: opts.harness,
         base_sha,
     };
@@ -197,9 +255,41 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
         status: "open".into(),
         opened_at: utc_now_iso(),
         closed_at: None,
+        transitions,
     };
     write_json(&ldir.join("lane.json"), &rec)?;
     Ok(rec)
+}
+
+pub fn stage_lane(opts: &StageArgs) -> Result<StageStamp, String> {
+    validate_ident(&opts.lane, "lane")?;
+    validate_ident(&opts.stage, "stage")?;
+    let root = repo_root(&opts.repo)?;
+    let lfile = gp_state_dir()?
+        .join("board")
+        .join(repo_key(&root).1)
+        .join(&opts.lane)
+        .join("lane.json");
+    let mut rec: LaneRecord = read_json(&lfile)?;
+    let wt = Path::new(&rec.worktree);
+    if !wt.is_dir() {
+        return Err(format!("lane worktree missing: {}", wt.display()));
+    }
+    let tree_sha = git(wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string();
+    let stamp = StageStamp {
+        stage: opts.stage.clone(),
+        role: opts.role.or(rec.meta.role),
+        tree_sha,
+        at: utc_now_iso(),
+        note: opts.note.clone(),
+    };
+    rec.meta.stage.clone_from(&opts.stage);
+    if opts.role.is_some() {
+        rec.meta.role = opts.role;
+    }
+    rec.transitions.push(stamp.clone());
+    write_json(&lfile, &rec)?;
+    Ok(stamp)
 }
 
 pub fn list_board(repo_filter: Option<&Path>, all: bool) -> Result<Vec<BoardRow>, String> {
@@ -250,7 +340,7 @@ pub fn list_board(repo_filter: Option<&Path>, all: bool) -> Result<Vec<BoardRow>
 }
 
 pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
-    validate_lane(&opts.lane)?;
+    validate_ident(&opts.lane, "lane")?;
     let root = repo_root(&opts.repo)?;
     let ldir = gp_state_dir()?
         .join("board")
@@ -262,52 +352,80 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     if !wt.is_dir() {
         return Err(format!("lane worktree missing: {}", wt.display()));
     }
-    let head_sha = git(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
 
-    if opts.remove_worktree && !rec.in_place && !opts.force {
-        if !git(&wt, &["status", "--porcelain"])?.trim().is_empty() {
-            return Err(format!(
-                "refusing to remove dirty worktree {}; pass --force",
-                wt.display()
-            ));
+    let head_sha = git(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
+    let tree_sha = git(&wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string();
+    let hyg = run_hygiene(&wt, Some(&rec.meta.base_sha), false)?;
+    let (gate_status, gate_exit) = match opts.gate.as_deref() {
+        None => ("skipped".to_string(), None),
+        Some(cmd) => match Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir(&wt)
+            .status()
+        {
+            Ok(st) if st.success() => ("passed".to_string(), Some(0)),
+            Ok(st) => ("failed".to_string(), Some(st.code().unwrap_or(1))),
+            Err(_) => ("unavailable".to_string(), None),
+        },
+    };
+
+    if !opts.force {
+        let mut blockers = Vec::new();
+        if !hyg.ok {
+            blockers.push(format!("hygiene failed ({})", hyg.findings.join("; ")));
         }
-        let on_main = git_ok(
-            &root,
-            &["show-ref", "--verify", "--quiet", "refs/heads/main"],
-        ) && git_ok(&root, &["merge-base", "--is-ancestor", &head_sha, "main"]);
-        let merged = head_sha == rec.meta.base_sha
-            || git_ok(&root, &["merge-base", "--is-ancestor", &head_sha, "HEAD"])
-            || on_main;
-        if !merged {
+        if opts.gate.is_some() && gate_status != "passed" {
+            blockers.push(format!("gate {gate_status}"));
+        }
+        if rec
+            .meta
+            .tube
+            .as_deref()
+            .and_then(find_tube)
+            .is_some_and(|t| t.read_only_code)
+        {
+            let touched = diff_paths(&wt, &rec.meta.base_sha)?;
+            let bad: Vec<_> = touched.into_iter().filter(|p| !is_doc_path(p)).collect();
+            if !bad.is_empty() {
+                blockers.push(format!(
+                    "read-only tube touched non-doc files: {}",
+                    bad.join(", ")
+                ));
+            }
+        }
+        if opts.remove_worktree && !rec.in_place {
+            if !git(&wt, &["status", "--porcelain"])?.trim().is_empty() {
+                blockers.push(format!("dirty worktree {}", wt.display()));
+            }
+            let on_main = git_ok(
+                &root,
+                &["show-ref", "--verify", "--quiet", "refs/heads/main"],
+            ) && git_ok(&root, &["merge-base", "--is-ancestor", &head_sha, "main"]);
+            let merged = head_sha == rec.meta.base_sha
+                || git_ok(&root, &["merge-base", "--is-ancestor", &head_sha, "HEAD"])
+                || on_main;
+            if !merged {
+                blockers.push(format!("unmerged commit {}", short_sha(&head_sha)));
+            }
+        }
+        if !blockers.is_empty() {
             return Err(format!(
-                "refusing to remove worktree {} with unmerged commit {}; merge or pass --force",
-                wt.display(),
-                short_sha(&head_sha)
+                "exit lock refused close ({}); pass --force to override",
+                blockers.join("; ")
             ));
         }
     }
 
-    let hyg = run_hygiene(&wt, Some(&rec.meta.base_sha), false)?;
-    let gate_exit = match opts.gate.as_deref() {
-        Some(cmd) => Some(
-            Command::new("sh")
-                .args(["-c", cmd])
-                .current_dir(&wt)
-                .status()
-                .map_err(|e| format!("gate: {e}"))?
-                .code()
-                .unwrap_or(1),
-        ),
-        None => None,
-    };
     let closed_at = utc_now_iso();
     let receipt = CloseReceipt {
         meta: rec.meta.clone(),
         head_sha,
+        tree_sha,
         mass: hyg.mass,
         hygiene_ok: hyg.ok,
         hygiene_findings: hyg.findings,
         gate_cmd: opts.gate.clone(),
+        gate_status,
         gate_exit,
         closed_at: closed_at.clone(),
     };
