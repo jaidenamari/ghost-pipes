@@ -200,24 +200,57 @@ fn is_sensitive_filename(name: &str) -> bool {
         || has_ext(&lc, &["env", "key", "pem", "p12", "pfx", "db"])
 }
 
-fn walk_sensitive(base: &Path, rel: &str, out: &mut Vec<String>) {
-    let dir = base.join(rel);
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let child_rel = if rel.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{name}", rel.trim_end_matches('/'))
+const MAX_IGNORED_EXPAND: usize = 64;
+const MAX_IGNORED_DEPTH: usize = 64;
+
+struct IgnoredWalk<'a> {
+    base: &'a Path,
+    sensitive_only: bool,
+    limit: usize,
+    out: &'a mut Vec<String>,
+    truncated: bool,
+    skipped_ds_store: bool,
+}
+
+impl IgnoredWalk<'_> {
+    fn walk(&mut self, rel: &str, depth: usize) {
+        if depth == 0 {
+            self.out.push(format!("{}/", rel.trim_end_matches('/')));
+            return;
+        }
+        let Ok(rd) = fs::read_dir(self.base.join(rel)) else {
+            self.out.push(format!("{}/", rel.trim_end_matches('/')));
+            return;
         };
-        if is_sensitive_filename(&name) {
-            out.push(child_rel);
-        } else if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            walk_sensitive(base, &child_rel, out);
+        let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".DS_Store" {
+                self.skipped_ds_store = true;
+                continue;
+            }
+            if self.out.len() >= self.limit {
+                self.truncated = true;
+                return;
+            }
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{name}", rel.trim_end_matches('/'))
+            };
+            let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+            if self.sensitive_only {
+                if is_sensitive_filename(&name) {
+                    self.out.push(child_rel);
+                } else if is_dir {
+                    self.walk(&child_rel, depth - 1);
+                }
+            } else if is_dir {
+                self.walk(&child_rel, depth - 1);
+            } else {
+                self.out.push(child_rel);
+            }
         }
     }
 }
@@ -230,14 +263,33 @@ fn blocking_ignored_paths(wt: &Path, ignored: &[String]) -> Vec<String> {
         if trimmed.rsplit('/').next() == Some(".DS_Store") {
             continue;
         }
-        if norm.ends_with('/') {
+        let is_dir = norm.ends_with('/')
+            || wt
+                .join(trimmed)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir());
+        if is_dir {
             let leaf = trimmed.rsplit('/').next().unwrap_or("");
-            if REGENERABLE_CACHE_DIRS.contains(&leaf) {
-                walk_sensitive(wt, trimmed, &mut blocking);
-                continue;
+            let sensitive_only = REGENERABLE_CACHE_DIRS.contains(&leaf);
+            let start = blocking.len();
+            let mut walker = IgnoredWalk {
+                base: wt,
+                sensitive_only,
+                limit: start.saturating_add(MAX_IGNORED_EXPAND),
+                out: &mut blocking,
+                truncated: false,
+                skipped_ds_store: false,
+            };
+            walker.walk(trimmed, MAX_IGNORED_DEPTH);
+            let (truncated, skipped_ds_store) = (walker.truncated, walker.skipped_ds_store);
+            if truncated {
+                blocking.push(format!("{trimmed}/... (truncated)"));
+            } else if !sensitive_only && blocking.len() == start && !skipped_ds_store {
+                blocking.push(entry.clone());
             }
+            continue;
         }
-        blocking.push(entry.clone());
+        blocking.push(norm);
     }
     blocking
 }

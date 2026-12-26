@@ -377,9 +377,13 @@ fn switchboard_worktree_hygiene_exit_lock_trash_and_bare_layout() {
             .success()
     );
 
-    // Fault 01 (build/docker/.env), Fault 06 (skip-worktree), Fault 05 (post-gate edit), R2-M2 (force dirty tree_sha)
+    // Fault 01 (build/docker/.env & dist/.env), Fault 06 (skip-worktree), Fault 05 (post-gate edit), R2-M2 (force dirty tree_sha)
     fs::create_dir_all(wtg.join("build/docker")).unwrap();
-    fs::write(wtg.join(".gitignore"), ".env\ntarget/\nnode_modules/\n").unwrap();
+    fs::write(
+        wtg.join(".gitignore"),
+        ".env\ndist/\ntarget/\nnode_modules/\n",
+    )
+    .unwrap();
     fs::write(wtg.join("build/docker/Dockerfile"), "FROM scratch\n").unwrap();
     git_ok(&wtg, &["add", "."]);
     git_ok(&wtg, &["commit", "-m", "build dir"]);
@@ -390,13 +394,21 @@ fn switchboard_worktree_hygiene_exit_lock_trash_and_bare_layout() {
     fs::create_dir_all(wtg.join("target/debug")).unwrap();
     fs::write(wtg.join("target/debug/app"), "bin\n").unwrap();
     fs::write(wtg.join("build/docker/.env"), "K=1\n").unwrap();
+    fs::create_dir_all(wtg.join("dist/nested")).unwrap();
+    fs::write(wtg.join("dist/.env"), "D=1\n").unwrap();
+    fs::write(wtg.join("dist/nested/plan.local.md"), "plan\n").unwrap();
     let r_env = run_gp(&wtg, &["close", "good", "--remove-worktree"]);
+    let env_err = String::from_utf8_lossy(&r_env.stderr);
     assert!(
         !r_env.status.success()
-            && String::from_utf8_lossy(&r_env.stderr).contains("build/docker/.env")
+            && env_err.contains("build/docker/.env")
+            && env_err.contains("dist/.env")
+            && env_err.contains("dist/nested/plan.local.md"),
+        "expected exact ignored paths, got: {env_err}"
     );
-    assert!(wtg.join("build/docker/.env").is_file());
+    assert!(wtg.join("build/docker/.env").is_file() && wtg.join("dist/.env").is_file());
     fs::remove_file(wtg.join("build/docker/.env")).unwrap();
+    fs::remove_dir_all(wtg.join("dist")).unwrap();
 
     git_ok(&wtg, &["update-index", "--skip-worktree", "src/ok.rs"]);
     fs::write(wtg.join("src/ok.rs"), "pub fn ok() { /* local */ }\n").unwrap();
