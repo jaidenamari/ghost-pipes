@@ -330,8 +330,8 @@ fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
         String::from_utf8_lossy(&stg.stderr)
     );
 
-    // Kills M04, M05, M06: untracked file AND gitignored .env block --remove-worktree even with --force; lane stays open
-    fs::write(wta.join(".gitignore"), ".env\n").unwrap();
+    // Kills M04, M05, M06: untracked & non-build ignored files block --remove-worktree even with --force; build caches pass
+    fs::write(wta.join(".gitignore"), ".env\ntarget/\nnode_modules/\n").unwrap();
     git_ok(&wta, &["add", ".gitignore"]);
     git_ok(&wta, &["commit", "-m", "ignore"]);
     fs::write(wta.join("src/wip.rs"), "pub fn w() {}\n").unwrap();
@@ -347,18 +347,27 @@ fn hygiene_nul_safe_paths_and_switchboard_exit_lock_guards() {
     assert_eq!(board_open.as_array().unwrap().len(), 1);
     fs::remove_file(wta.join("src/wip.rs")).unwrap();
 
+    // Squash-merge first so only ignored-file guard is under test: target/ + node_modules/ + .env refuses & lists ONLY .env
+    git_ok(&repo_a, &["merge", "--squash", "gp/fix"]);
+    git_ok(&repo_a, &["commit", "-m", "squash fix"]);
+    fs::create_dir_all(wta.join("target/debug")).unwrap();
+    fs::create_dir_all(wta.join("node_modules/pkg")).unwrap();
+    fs::write(wta.join("target/debug/app"), "bin\n").unwrap();
+    fs::write(wta.join("node_modules/pkg/index.js"), "export {};\n").unwrap();
     fs::write(wta.join(".env"), "SECRET=1\n").unwrap();
+    let ign_refuse = run_gp(&wta, &["close", "fix", "--remove-worktree"]);
+    assert!(!ign_refuse.status.success());
+    let ign_err = String::from_utf8_lossy(&ign_refuse.stderr);
     assert!(
-        !run_gp(&wta, &["close", "fix", "--remove-worktree"])
-            .status
-            .success()
+        ign_err.contains(".env")
+            && !ign_err.contains("target/")
+            && !ign_err.contains("node_modules/"),
+        "{ign_err}"
     );
     assert!(wta.join(".env").is_file());
     fs::remove_file(wta.join(".env")).unwrap();
 
-    // Squash-merge counts as merged without --discard-worktree; kills M08 (tree_sha != head_sha) & M09 (status=closed)
-    git_ok(&repo_a, &["merge", "--squash", "gp/fix"]);
-    git_ok(&repo_a, &["commit", "-m", "squash fix"]);
+    // With only regenerable build caches left, squash-merged close --remove-worktree succeeds; kills M08 & M09
     let expected_tree = git_out(&wta, &["rev-parse", "HEAD^{tree}"]);
     let ok_close = run_gp(
         &repo_a,

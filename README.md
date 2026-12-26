@@ -58,7 +58,7 @@ gp hygiene --base HEAD~1 --strict-mass
 4. A Tier-0 read-only tube (`design` or `discovery`) touched, renamed, or created any non-doc file outside `*.md|html|png|svg`, `docs/**`, `specs/**`, `notes/**`, `research/**`, or
 5. The lane is already closed.
 
-`--remove-worktree` removes the worktree *before* writing `receipt.json` and only when the worktree has zero uncommitted changes, zero gitignored files (preserving `.env`, `notes/`), and commits are merged (ancestor or squash/rebase tree-equivalent). Pass `--discard-worktree` to explicitly override destructive removal.
+`--remove-worktree` removes the worktree *before* writing `receipt.json` and only when the worktree has zero uncommitted changes, zero non-build gitignored files (allowing regenerable caches like `target/`, `node_modules/`, `dist/`, `build/`, `.DS_Store` while preserving `.env`, `notes/`, etc. and listing exact paths that would be lost), and commits are merged (ancestor or squash/rebase tree-equivalent). Pass `--discard-worktree` to explicitly override destructive removal.
 
 ## Asset Resolution
 

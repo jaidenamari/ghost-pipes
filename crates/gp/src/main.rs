@@ -44,7 +44,7 @@ const SKILL_GUIDE: &str = "\
 - `gp close <lane> [--repo <dir>] [--gate <cmd>] [--remove-worktree] [--discard-worktree] [--force] [--json]`
   Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`).
   Refuses uncommitted edits, unhealthy diffs, failed gates, read-only code edits, or re-closing (`--force` overrides).
-  `--remove-worktree` refuses dirty, gitignored, or unmerged worktrees (`--discard-worktree` overrides).
+  `--remove-worktree` refuses dirty, non-build gitignored (lists exact paths; lets build caches like target/node_modules pass), or unmerged worktrees (`--discard-worktree` overrides).
 - `gp hygiene [--repo <dir>] [--base <rev>] [--strict-mass] [--json]`
   Checks valid `--base`, `CLAUDE.md == @AGENTS.md`, bare TODO/FIXME, scratch files, and `test:src` diff mass.
 ";

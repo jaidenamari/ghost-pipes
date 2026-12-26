@@ -161,6 +161,34 @@ pub fn is_doc_path(path: &str) -> bool {
             .any(|p| lc.starts_with(p))
 }
 
+#[must_use]
+pub fn is_regenerable_build_path(path: &str) -> bool {
+    path.replace('\\', "/")
+        .trim_end_matches('/')
+        .split('/')
+        .any(|seg| {
+            matches!(
+                seg,
+                "target"
+                    | "node_modules"
+                    | "dist"
+                    | "build"
+                    | ".next"
+                    | ".nuxt"
+                    | ".svelte-kit"
+                    | ".turbo"
+                    | ".parcel-cache"
+                    | "__pycache__"
+                    | ".pytest_cache"
+                    | ".mypy_cache"
+                    | ".ruff_cache"
+                    | ".cache"
+                    | ".gradle"
+                    | ".DS_Store"
+            )
+        })
+}
+
 fn allocate_worktree_dir(
     state: &Path,
     root: &Path,
@@ -482,14 +510,20 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     if opts.remove_worktree && !rec.in_place && !opts.discard_worktree {
         if is_dirty {
             blockers.push(format!(
-                "dirty worktree {}; pass --discard-worktree to drop",
-                wt.display()
+                "refusing --remove-worktree; uncommitted files would be lost: {} (pass --discard-worktree to delete)",
+                status.dirty_non_ignored.join(", ")
             ));
         }
-        if !status.ignored.is_empty() {
+        let non_build_ignored: Vec<&str> = status
+            .ignored
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !is_regenerable_build_path(p))
+            .collect();
+        if !non_build_ignored.is_empty() {
             blockers.push(format!(
-                "gitignored files in worktree ({}); move them or pass --discard-worktree",
-                status.ignored.join(", ")
+                "refusing --remove-worktree; non-build ignored files would be lost: {} (pass --discard-worktree to delete)",
+                non_build_ignored.join(", ")
             ));
         }
         let has_main = git_ok(
