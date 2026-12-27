@@ -27,7 +27,12 @@ Never attach to, read, or launch the human's live browser profile, default user-
 **Mandatory launch invariants:**
 1. Always pass **`--mute-audio`** on every headless Chromium/Playwright launch so background audio never plays on the host.
 2. Always use a **disposable `--user-data-dir`** (or fresh ephemeral Playwright context) that is cleaned up after the owned process exits.
-3. Discover the installed headless binary dynamically—never hardcode stale build numbers or machine-specific user paths.
+3. **macOS direct Chrome / Chromium rule (prevents TCC Apple Music / Photos popups):** whenever invoking Google Chrome or Chromium directly (`--headless=new`, `--dump-dom`, CDP, etc.), **always** pass:
+   ```
+   --mute-audio --no-first-run --no-default-browser-check --disable-extensions --disable-component-extensions-with-background-pages --disable-sync --user-data-dir=<fresh_mktemp_dir>
+   ```
+   and delete `<fresh_mktemp_dir>` on exit. Launching Chrome without an isolated `--user-data-dir` and `--disable-extensions` loads the default profile's media-gallery helpers and triggers blocking macOS `tccd` Apple Music / Photos permission popups. Playwright's `launch()` already creates a fresh temporary profile by default; **never** point `launchPersistentContext()` at `~/Library/Application Support/Google/Chrome` (or any default browser profile).
+4. Discover the installed headless binary dynamically—never hardcode stale build numbers or machine-specific user paths.
 
 ### Dynamic Playwright / headless-shell discovery
 
