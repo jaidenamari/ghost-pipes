@@ -494,7 +494,7 @@ pub fn prepare_imbue(
     };
     atomic_write(&bundle_path, bundle.as_bytes())?;
     let bstr = bundle_path.display().to_string();
-    let sdir = gp_home.join("skills").display().to_string();
+    let sdir = absolutize(&gp_home.join("skills"))?.display().to_string();
     let cwd_s = cwd.display().to_string();
     let (m, e) = (wf_opts.model.as_deref(), wf_opts.effort.as_deref());
     let inline = || {
@@ -545,7 +545,10 @@ pub fn prepare_imbue(
             }
         }
         Harness::Agy => {
-            add(&["agy", "--mode", "auto", "--add-dir", &sdir]);
+            add(&["agy", "--mode", "auto", "--add-dir", &cwd_s]);
+            if sdir != cwd_s {
+                add(&["--add-dir", &sdir]);
+            }
             if let Some(x) = m {
                 add(&["--model", x]);
             }

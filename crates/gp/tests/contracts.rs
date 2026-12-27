@@ -196,33 +196,51 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
         ..Default::default()
     };
     let out_b = tmp.path().join("BUNDLE.md");
-    let claude = prepare_imbue(
-        &gp_home,
-        Harness::Claude,
-        &(None, s(&["direct"])),
-        tmp.path(),
-        &wf_opts,
-        Some("--danger"),
-        Some(&out_b),
-    )
-    .unwrap();
+    let imbue = |h, dir: &Path, task| {
+        prepare_imbue(
+            &gp_home,
+            h,
+            &(None, s(&["direct"])),
+            dir,
+            &wf_opts,
+            task,
+            Some(&out_b),
+        )
+        .unwrap()
+    };
+    let claude = imbue(Harness::Claude, tmp.path(), Some("--danger"));
     assert!(claude.argv.windows(2).any(|w| w == ["--", "--danger"]));
-    let codex = prepare_imbue(
-        &gp_home,
-        Harness::Codex,
-        &(None, s(&["direct"])),
-        tmp.path(),
-        &wf_opts,
-        Some("go"),
-        Some(&out_b),
-    )
-    .unwrap();
+    let codex = imbue(Harness::Codex, tmp.path(), Some("go"));
     assert!(
         codex
             .argv
             .windows(2)
             .any(|w| w == ["-c", "model_reasoning_effort=\"high\""])
     );
+
+    // Agy pre-trusts resolved canonical cwd via --add-dir without duplicating skills dir
+    let (work_real, work_link) = (tmp.path().join("work-real"), tmp.path().join("work-link"));
+    fs::create_dir_all(&work_real).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&work_real, &work_link).unwrap();
+    let cwd_in = if work_link.exists() {
+        &work_link
+    } else {
+        &work_real
+    };
+    let canon = |p: &Path| fs::canonicalize(p).unwrap().display().to_string();
+    let add_dirs = |p: &gp::workflows::ImbuePlan| -> Vec<String> {
+        p.argv
+            .windows(2)
+            .filter(|w| w[0] == "--add-dir")
+            .map(|w| w[1].clone())
+            .collect()
+    };
+    let (cwork, cskills) = (canon(&work_real), canon(&gp_home.join("skills")));
+    let agy = imbue(Harness::Agy, cwd_in, Some("go"));
+    assert_eq!(add_dirs(&agy), vec![cwork, cskills.clone()]);
+    let agy_same = imbue(Harness::Agy, &gp_home.join("skills"), None);
+    assert_eq!(add_dirs(&agy_same), vec![cskills]);
 }
 
 #[test]
