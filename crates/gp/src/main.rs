@@ -32,6 +32,7 @@ const SKILL_GUIDE: &str = "\
 - Migration (`migrations/`, `*.sql`, `prisma/schema.*`, `*migration*`) -> `real-boundary`
 - UI (`*.html|css|scss|tsx|jsx`, `page|site|theme`) -> `ui-validate`
 - Boundary (`*.service`, `*cloud-init*`, `deploy`, `*Dockerfile*`, `*compose*.y[a]ml`, `pty` token incl. CamelCase) -> `real-boundary`
+- CI (`.github/workflows|actions`, `.gitlab-ci*`, `Jenkinsfile`, `.circleci`, `.buildkite`, `azure-pipelines*`, ...) -> `real-boundary`, tube `core`
 
 ## Opt-In Audits (never part of a tube or path floor)
 - `--workflow security-audit` | `--workflow perf-audit` (add `--tube discovery` for a read-only audit lane)
@@ -50,7 +51,7 @@ const SKILL_GUIDE: &str = "\
   Refuses uncommitted/skip-worktree/gate-mutated edits, unhealthy diffs, failed gates, read-only code edits, or re-closing (`--force` overrides).
   `--remove-worktree` moves worktree into `~/.gp/trash/` (never rm -rf); refuses dirty, non-cache ignored files (listing exact paths), locked, or unmerged worktrees (`--discard-worktree` overrides).
   Stamps `effective_tube` (declared tube raised to what the diff touches, never lowered) + `release_valve`; `gp board --all` shows both while `HEAD` matches the receipt:
-  `auto-pr` (gate passed, surgical, <= 8 files and <= 250 lines) | `human-review` (gate passed, anything larger or riskier) | `read-only` (clean design/discovery) | `hold` (dirty, unhealthy, or no passing gate).
+  `auto-pr` (gate passed, surgical, <= 8 files, <= 250 lines, no binary files) | `human-review` (gate passed, anything larger or riskier) | `read-only` (clean design/discovery) | `hold` (dirty, unhealthy, or no passing gate).
   Workers never push or open PRs; the orchestrator does, for the exact `base_sha..head_sha` judged, and `auto-pr` still needs an independent critic pass first.
 - `gp trash [list|empty] [--json]`
 - `gp hygiene [--repo <dir>] [--base <rev>] [--strict-mass] [--json]`
@@ -391,10 +392,11 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                     )
                 });
                 println!(
-                    "closed {}  {rev}  tree={}  files={}  src=+{}/-{}  test=+{}/-{}  hygiene={}  gate={}{release}{trashed}",
+                    "closed {}  {rev}  tree={}  files={}  binary={}  src=+{}/-{}  test=+{}/-{}  hygiene={}  gate={}{release}{trashed}",
                     r.meta.lane,
                     short_sha(&r.tree_sha),
                     m.files_changed,
+                    m.binary_files,
                     m.src_added,
                     m.src_deleted,
                     m.test_added,

@@ -188,6 +188,22 @@ const CORE_KEYWORDS: &[&str] = &[
     "policy",
 ];
 
+/// Lowercase path fragments of pipeline definitions, which run with repo credentials.
+const CI_MARKERS: &[&str] = &[
+    ".github/workflows",
+    ".github/actions",
+    ".gitea/workflows",
+    ".forgejo/workflows",
+    ".gitlab-ci",
+    ".gitlab/ci",
+    ".circleci",
+    ".buildkite",
+    ".travis.y",
+    "jenkinsfile",
+    "azure-pipelines",
+    "bitbucket-pipelines",
+];
+
 #[derive(Debug, Clone, Default, Args)]
 pub struct WorkflowOpts {
     #[arg(long)]
@@ -304,6 +320,7 @@ pub fn is_boundary_path(path: &str) -> bool {
         || lc.contains("cloud-init")
         || lc.split('/').any(|s| s == "deploy")
         || lc.contains("dockerfile")
+        || CI_MARKERS.iter().any(|m| lc.contains(m))
         || compose
         || pty_tok
 }

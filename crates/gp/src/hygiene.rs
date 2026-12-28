@@ -10,6 +10,9 @@ use crate::{
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiffMass {
     pub files_changed: usize,
+    /// Files git reports as `-\t-`: changed content that no line count reflects.
+    #[serde(default)]
+    pub binary_files: usize,
     pub src_added: usize,
     pub src_deleted: usize,
     pub test_added: usize,
@@ -144,6 +147,7 @@ pub fn compute_numstat(repo: &Path, base: Option<&str>) -> DiffMass {
             continue;
         }
         mass.files_changed += 1;
+        mass.binary_files += usize::from(a == "-");
         let (add, del) = (a.parse().unwrap_or(0), d.parse().unwrap_or(0));
         if is_test_path(&path) {
             mass.test_added += add;

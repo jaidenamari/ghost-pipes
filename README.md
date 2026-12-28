@@ -53,7 +53,7 @@ gp close fix-parser --gate "cargo test" --remove-worktree
 | `04` | `core` | Property & Falsifier Swarms | `write-plans, proptest-praxis, mutation-challenger, root-and-branch` (+ floors) | `intake -> spec -> oracle -> build -> verify -> critic` |
 | `05` | `migration` | Schema & Round-Trip | `real-boundary, root-and-branch` (+ floors) | `intake -> generate -> apply -> roundtrip -> sync` |
 
-- **Monotonic path floors (`--for <paths>` / `--diff <rev>`):** `recommended_tube` follows `core > migration > ui > surgical`, adding `ui-validate` for UI files and `real-boundary` for migrations, services, Dockerfiles, and PTY code (bypass with `--exact`).
+- **Monotonic path floors (`--for <paths>` / `--diff <rev>`):** `recommended_tube` follows `core > migration > ui > surgical`, adding `ui-validate` for UI files and `real-boundary` for migrations, services, Dockerfiles, CI pipelines, and PTY code (bypass with `--exact`). CI pipeline files (`.github/workflows/`, `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/`, and similar) always resolve to `core`.
 - **Disjoint roles on `--tube core`:** pass `--role <author|oracle|builder|critic>` (`spec` aliases `author`) so each worker receives only its lane skills (`author`: `write-plans`, `oracle`: `proptest-praxis`, `builder`: `proptest-praxis, root-and-branch`, `critic`: `mutation-challenger`).
 - **Opt-in audits (`--workflow security-audit`, `--workflow perf-audit`):** refutation-first checklists where every finding carries a reproduction or a measurement. No tube or path floor adds them; name them explicitly, for example `gp open api-audit --tube discovery --workflow security-audit`.
 
@@ -77,8 +77,8 @@ Workers commit in their lane and never push. `gp close` tells the orchestrator w
 
 | `release_valve` | When | Orchestrator action |
 | --- | --- | --- |
-| `auto-pr` | Gate passed, `effective_tube` is `surgical`, at most 8 files and 250 changed lines | After an independent critic pass, push and open or update the PR |
-| `human-review` | Gate passed, but the tube is `ui`, `core`, or `migration`, or the diff is over either limit | Open a draft or stacked PR for a person to review |
+| `auto-pr` | Gate passed, `effective_tube` is `surgical`, at most 8 files and 250 changed lines, no binary files | After an independent critic pass, push and open or update the PR |
+| `human-review` | Gate passed, but the tube is `ui`, `core`, or `migration`, the diff is over either limit, or it changes a binary file | Open a draft or stacked PR for a person to review |
 | `read-only` | `design` or `discovery` lane that touched only docs; a gate is optional | Nothing to release |
 | `hold` | Dirty or gate-modified tree, failed hygiene, code edits on a read-only tube, or no passing `--gate` | Do not push |
 

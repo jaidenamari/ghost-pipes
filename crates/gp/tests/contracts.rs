@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use gp::board::CloseReceipt;
 use gp::hygiene::{is_test_path, run_hygiene, scan_unified_diff};
 use gp::workflows::{
     CATALOG, Harness, Role, TUBES, WorkflowOpts, compile_bundle, prepare_imbue, recommended_tube,
@@ -60,7 +61,8 @@ proptest! {
         ]), 0..5),
         extra in prop::collection::vec(prop::sample::select(vec![
             "src/util.rs", "web/App.tsx", "web/theme/tokens.json", "deploy/api.service",
-            "app/Dockerfile.prod", "src/ConptyConnection.cpp", "src/core/mod.rs", "migrations/002.sql"
+            "app/Dockerfile.prod", "src/ConptyConnection.cpp", "src/core/mod.rs", "migrations/002.sql",
+            ".github/workflows/ci.yml"
         ]), 0..4),
     ) {
         let pa: Vec<String> = a.into_iter().map(Into::into).collect();
@@ -176,6 +178,22 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
     );
     assert_eq!(recommended_tube(&s(&["web/App.tsx"])), "ui");
     assert_eq!(recommended_tube(&s(&["src/util.rs"])), "surgical");
+    for ci in [
+        ".github/workflows/release.yml",
+        ".github/actions/sign/action.yml",
+        ".gitlab-ci.yml",
+        "Jenkinsfile",
+        "ci/Jenkinsfile.release",
+        ".circleci/config.yml",
+        ".buildkite/pipeline.yml",
+        "azure-pipelines.yml",
+        "bitbucket-pipelines.yml",
+        ".travis.yml",
+    ] {
+        assert_eq!(recommended_tube(&s(&[ci, "web/App.tsx"])), "core", "{ci}");
+    }
+    let not_ci = s(&[".github/ISSUE_TEMPLATE/bug.md", "docs/workflows/ci.md"]);
+    assert_eq!(recommended_tube(&not_ci), "surgical");
 
     let gp_home = resolve_gp_home();
     let bundle = compile_bundle(&gp_home, &s(&["proptest-praxis"])).unwrap();
@@ -678,7 +696,7 @@ fn release_valve_ratchets_on_diff_and_fails_closed() {
         "echo x > src/late.rs && git add -A && git commit -qm late",
         "--force",
     ];
-    // (lane, declared tube, (path, added lines), close flags, effective_tube, release_valve)
+    // (lane, declared tube, (path, added lines; 0 = binary blob), close flags, effective_tube, release_valve)
     #[rustfmt::skip]
     #[allow(clippy::type_complexity)]
     let cases: &[(&str, &str, &[(&str, usize)], &[&str], &str, &str)] = &[
@@ -689,6 +707,9 @@ fn release_valve_ratchets_on_diff_and_fails_closed() {
         ("to-ui", "surgical", &[("web/App.tsx", 1)], pass, "ui", "human-review"),
         ("to-migration", "surgical", &[("migrations/001.sql", 1)], pass, "migration", "human-review"),
         ("to-core", "surgical", &[("src/auth/token.rs", 1)], pass, "core", "human-review"),
+        ("to-ci", "surgical", &[(".github/workflows/ci.yml", 1)], pass, "core", "human-review"),
+        ("binary", "surgical", &[("assets/logo.png", 0)], pass, "surgical", "human-review"),
+        ("docs-binary", "design", &[("docs/api.png", 0)], &[], "design", "read-only"),
         ("never-lowered", "core", small, pass, "core", "human-review"),
         ("no-gate", "surgical", small, &[], "surgical", "hold"),
         ("red-gate", "surgical", small, red, "surgical", "hold"),
@@ -706,7 +727,12 @@ fn release_valve_ratchets_on_diff_and_fails_closed() {
         for (path, lines) in *files {
             let p = wt.join(path);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(p, "x\n".repeat(*lines)).unwrap();
+            let body = if *lines == 0 {
+                "\0".into()
+            } else {
+                "x\n".repeat(*lines)
+            };
+            fs::write(p, body).unwrap();
         }
         if *lane != "dirty" {
             git_ok(&wt, &["add", "."]);
@@ -721,7 +747,7 @@ fn release_valve_ratchets_on_diff_and_fails_closed() {
         );
         let repo_board = fs::read_dir(state.join("board")).unwrap().next().unwrap();
         let receipt = repo_board.unwrap().path().join(lane).join("receipt.json");
-        let receipt: serde_json::Value =
+        let mut receipt: serde_json::Value =
             serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
         for v in [&receipt, &board(lane)] {
             assert_eq!(v["effective_tube"], *effective, "{lane}");
@@ -732,6 +758,12 @@ fn release_valve_ratchets_on_diff_and_fails_closed() {
             git_ok(&wt, &["commit", "-qm", "unjudged", "--allow-empty"]);
             assert!(board(lane)["release_valve"].is_null());
         }
+        // Receipts lacking these fields must stay readable.
+        for field in ["binary_files", "effective_tube", "release_valve"] {
+            receipt.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        let old: CloseReceipt = serde_json::from_value(receipt).unwrap();
+        assert!(old.release.is_none());
     }
 }
 

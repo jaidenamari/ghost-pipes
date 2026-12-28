@@ -819,6 +819,7 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
             "passed" | "skipped" if read_only => ReleaseValve::ReadOnly,
             "passed"
                 if effective_tube == "surgical"
+                    && hyg.mass.binary_files == 0
                     && hyg.mass.files_changed <= SURGICAL_MAX_FILES
                     && hyg.mass.lines_changed() <= SURGICAL_MAX_LINES =>
             {
