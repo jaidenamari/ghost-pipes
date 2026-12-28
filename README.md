@@ -42,7 +42,7 @@ gp close fix-parser --gate "cargo test" --remove-worktree
 
 ### Stacked lanes and one-window review
 
-`--base <ref>` starts a new lane branch at a parent branch or commit instead of `HEAD`. Hygiene, diff counts, and the release valve then cover only the lane's own commits. The base must be an ancestor of the lane.
+`--base <ref>` starts a new lane branch at a parent branch or commit instead of `HEAD`. Hygiene, diff counts, and the release valve then cover only the lane's own commits. The base must stay an ancestor of the lane, so after rebasing one, re-run `gp open` with the new `--base` and `--force`.
 
 `gp surface`, or `gp close --surface`, brings a closed lane into the primary working tree for review in an IDE commit window:
 
@@ -51,9 +51,16 @@ gp open parser-errors --base gp/fix-parser --tube surgical
 gp close parser-errors --gate "cargo test" --surface --remove-worktree
 ```
 
-The primary working tree is now on `gp/parser-errors` at the base commit. Every modified, added, and deleted file is an unstaged change. The verified commit and its message stay at `refs/gp/verified/parser-errors`; to restore the branch to it, run `git reset --hard refs/gp/verified/parser-errors`, which discards any review edits.
+The primary working tree is now on `gp/parser-errors` at the base commit. Every modified, added, and deleted file is an unstaged change. The verified commit and its message stay at `refs/gp/verified/parser-errors`, recorded under `surfaced` in `lane.json`; to restore the branch to it, run `git reset --hard refs/gp/verified/parser-errors`, which discards any review edits.
 
-Surfacing refuses to start if the primary or lane working tree has uncommitted or untracked files, if it would overwrite an ignored file, or if the branch has moved. Open lanes and failed gates need `gp surface --force`.
+Surfacing checks everything before it changes anything, and a checkout that still fails puts both worktrees back. It refuses if:
+
+- the primary or lane working tree has uncommitted or untracked files, or an ignored file sits where the lane adds one;
+- the branch has moved, left its base, or is already surfaced;
+- a locked, missing, or unrelated worktree has the branch checked out;
+- the lane changes a submodule, whose commit an unstaged diff cannot hold.
+
+Open lanes, failed gates, and receipts closed dirty or with failed hygiene need `gp surface --force`.
 
 > **Tip for worktrees with `.env` files:** copy or symlink your local `.env` into the new worktree (`~/.gp/worktrees/<repo>/<lane>`); `gp close --remove-worktree` refuses to remove a worktree that still contains `.env`, `.key`, `.pem`, `.db`, or other non-cache gitignored files.
 
@@ -63,11 +70,13 @@ Surfacing refuses to start if the primary or lane working tree has uncommitted o
 | --- | --- | --- | --- | --- |
 | `00` | `design` | Tier-0 Read-Only | `write-plans` | `intake -> design -> human-gate -> spec` |
 | `01` | `discovery` | Tier-0 Read-Only | `write-plans` | `intake -> scout -> verify -> report` |
-| `02` | `surgical` | Tier-1 Fast Loop | `root-and-branch` (+ floors) | `intake -> oracle -> build -> verify` |
-| `03` | `ui` | Visual Fidelity | `ui-validate, root-and-branch` (+ floors) | `intake -> mock -> human-gate -> oracle -> build -> verify` |
+| `02` | `surgical` | Tier-1 Fast Loop | `direct` (+ floors) | `intake -> oracle -> build -> verify` |
+| `03` | `ui` | Visual Fidelity | `ui-validate` (+ floors) | `intake -> mock -> human-gate -> oracle -> build -> verify` |
 | `04` | `core` | Property & Falsifier Swarms | `write-plans, proptest-praxis, mutation-challenger, root-and-branch` (+ floors) | `intake -> spec -> oracle -> build -> verify -> critic` |
 | `05` | `migration` | Schema & Round-Trip | `real-boundary, root-and-branch` (+ floors) | `intake -> generate -> apply -> roundtrip -> sync` |
 
+- **`direct`:** the universal worker laws in `baseline/WORKER.md` alone, with no extra skill.
+- **Migration round trip:** `migration` lanes close only after a live `up -> down -> up` on a disposable database of the target engine, with identical columns, constraints, indexes, and data invariants. The tube writes this rule into every bundle.
 - **Monotonic path floors (`--for <paths>` / `--diff <rev>`):** `recommended_tube` follows `core > migration > ui > surgical`, adding `ui-validate` for UI files and `real-boundary` for migrations, services, Dockerfiles, CI pipelines, and PTY code (bypass with `--exact`). CI pipeline files (`.github/workflows/`, `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/`, and similar) always resolve to `core`.
 - **Disjoint roles on `--tube core`:** pass `--role <author|oracle|builder|critic>` (`spec` aliases `author`) so each worker receives only its lane skills (`author`: `write-plans`, `oracle`: `proptest-praxis`, `builder`: `proptest-praxis, root-and-branch`, `critic`: `mutation-challenger`).
 - **Opt-in audits (`--workflow security-audit`, `--workflow perf-audit`):** refutation-first checklists where every finding carries a reproduction or a measurement. No tube or path floor adds them; name them explicitly, for example `gp open api-audit --tube discovery --workflow security-audit`.
@@ -76,7 +85,7 @@ Surfacing refuses to start if the primary or lane working tree has uncommitted o
 
 `gp close` stamps `tree_sha` (`HEAD^{tree}` when clean) and 4-state `gate_status` (`passed | failed | skipped | unavailable`) into `receipt.json`, re-verifying status and `HEAD^{tree}` *after* `--gate` runs. Without `--force`, it refuses uncommitted/`skip-worktree`/gate-mutated edits, failed `gp hygiene` (bare `TODO`/`FIXME`, scratch `*.bak|orig|tmp`, invalid `--base`, or non-gitignored `CLAUDE.md != @AGENTS.md`), failed gates, non-doc edits on Tier-0 read-only tubes (`design`/`discovery`), or re-closing.
 
-`--remove-worktree` never runs permanent `rm -rf`: it moves the worktree to `~/.gp/trash/` only after verifying it is unlocked, clean (zero uncommitted or `skip-worktree` edits), merged (ancestor or squash/rebase tree-equivalent), and free of non-cache gitignored files (allowing only regenerable caches like `target/` or `node_modules/` with zero `.env`/key/local/db files inside, listing exact blocking paths otherwise). Inspect or purge trashed worktrees anytime:
+`--remove-worktree` never runs permanent `rm -rf`: it moves the worktree to `~/.gp/trash/` only after verifying it is unlocked, clean (zero uncommitted or `skip-worktree` edits), merged (ancestor or squash/rebase tree-equivalent), and free of non-cache gitignored files (allowing only regenerable caches like `target/` or `node_modules/` with zero `.env`/key/local/db files inside, listing exact blocking paths otherwise). `--discard-worktree` waives these checks except the lock. Inspect or purge trashed worktrees anytime:
 
 ```sh
 gp trash list

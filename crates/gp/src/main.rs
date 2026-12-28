@@ -22,11 +22,13 @@ const SKILL_GUIDE: &str = "\
 ## Six Named Control Tubes (`--tube <name>`)
 - `design`     (00 Tier-0 Read-Only)   write-plans | intake -> design -> human-gate -> spec
 - `discovery`  (01 Tier-0 Read-Only)   write-plans | intake -> scout -> verify -> report
-- `surgical`   (02 Tier-1 Fast Loop)   root-and-branch (+floors) | intake -> oracle -> build -> verify
-- `ui`         (03 Visual Fidelity)    ui-validate,root-and-branch (+floors) | intake -> mock -> human-gate -> oracle -> build -> verify
+- `surgical`   (02 Tier-1 Fast Loop)   direct (+floors) | intake -> oracle -> build -> verify
+- `ui`         (03 Visual Fidelity)    ui-validate (+floors) | intake -> mock -> human-gate -> oracle -> build -> verify
 - `core`       (04 Property/Falsifier) write-plans,proptest-praxis,mutation-challenger,root-and-branch (+floors)
                                        roles (--role): author/spec | oracle | builder | critic
 - `migration`  (05 Schema Round-Trip)  real-boundary,root-and-branch (+floors) | intake -> generate -> apply -> roundtrip -> sync
+                                       closes only after a live `up -> down -> up` leaves columns, constraints, indexes, and data invariants identical
+- `direct` is `baseline/WORKER.md` alone.
 
 ## Monotonic Path-Floor Rules (override with --exact; tube precedence: core > migration > ui > surgical)
 - Migration (`migrations/`, `*.sql`, `prisma/schema.*`, `*migration*`) -> `real-boundary`
@@ -45,19 +47,21 @@ const SKILL_GUIDE: &str = "\
 - `gp open <lane> [--repo <dir>] [--branch <name>] [--base <ref>] [--tube <t>] [--role <r>] [--workflow <csv>]`
   `        [--for <path>...] [--harness <h>] [--goal <text>] [--in-place] [--force] [--exact] [--json]`
   `--base` (default `HEAD`) starts a new branch at `<ref>` and measures hygiene, diff mass, and the release valve from it, so a stacked lane excludes its parent's commits.
+  The base must stay an ancestor of the lane: `open`, `close`, and `surface` refuse a branch rebased or reset off it.
 - `gp stage <lane> <stage> [--repo <dir>] [--role <r>] [--note <text>] [--json]`
 - `gp board [--repo <dir>] [--all] [--json]`
 - `gp close <lane> [--repo <dir>] [--gate <cmd>] [--in-place] [--remove-worktree] [--discard-worktree] [--surface] [--force] [--json]`
   Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`) after verifying post-gate tree cleanliness.
   Refuses uncommitted/skip-worktree/gate-mutated edits, unhealthy diffs, failed gates, read-only code edits, or re-closing (`--force` overrides).
-  `--remove-worktree` moves worktree into `~/.gp/trash/` (never rm -rf); refuses dirty, non-cache ignored files (listing exact paths), locked, or unmerged worktrees (`--discard-worktree` overrides).
+  `--remove-worktree` moves worktree into `~/.gp/trash/` (never rm -rf); refuses dirty, non-cache ignored files (listing exact paths), or unmerged worktrees (`--discard-worktree` overrides), and locked worktrees always.
   Stamps `effective_tube` (declared tube raised to what the diff touches, never lowered) + `release_valve`; `gp board --all` shows both while `HEAD` matches the receipt:
   `auto-pr` (gate passed, surgical, <= 8 files, <= 250 lines, no binary files) | `human-review` (gate passed, anything larger or riskier) | `read-only` (clean design/discovery) | `hold` (dirty, unhealthy, or no passing gate).
   Workers never push or open PRs; the orchestrator does, for the exact `base_sha..head_sha` judged, and `auto-pr` still needs an independent critic pass first.
 - `gp surface <lane> [--repo <dir>] [--remove-worktree] [--force] [--json]` (or `gp close --surface` to verify, close, and surface at once)
   Checks the lane branch out in the primary working tree, reset to `base_sha`, so every change shows as one uncommitted review list; nothing is staged and new files are intent-to-add.
-  The verified commit stays at `refs/gp/verified/<lane>`. The lane worktree is left detached, or trashed with `--remove-worktree`.
-  Refuses a dirty primary or lane tree and a diverged branch, always; refuses open lanes, failed gates, and commits made after close unless `--force`.
+  The verified commit stays at `refs/gp/verified/<lane>` and under `surfaced` in `lane.json`. The lane worktree is left detached, or trashed with `--remove-worktree`.
+  A failed checkout puts both worktrees back. Refuses open lanes, failed gates, dirty or unhygienic receipts, and commits made after close unless `--force`.
+  Refuses always: a dirty primary or lane tree, a diverged branch, an ignored file in the way, a submodule change, a locked or missing worktree holding the branch, or a lane already surfaced.
 - `gp trash [list|empty] [--json]`
 - `gp hygiene [--repo <dir>] [--base <rev>] [--strict-mass] [--json]`
   Checks valid `--base`, `CLAUDE.md == @AGENTS.md` (when not gitignored), bare TODO/FIXME (immune to user diff config & pure renames), scratch files, and `test:src` diff mass.

@@ -3,7 +3,7 @@
   Sheet 01: Ghost Pipes v2 Architecture
   Sources read:
     - crates/gp/src/workflows.rs (6 tubes 00..05, Role, CATALOG, path_floors, ratchet_tube, prepare_imbue, exec_in_place)
-    - crates/gp/src/board.rs (open_lane, stage_lane, list_board, close_lane Exit Lock, ReleaseValve, is_doc_path)
+    - crates/gp/src/board.rs (open_lane, stage_lane, list_board, surface_lane, close_lane Exit Lock, ReleaseValve, is_doc_path)
     - crates/gp/src/hygiene.rs (run_hygiene, scan_unified_diff, NARRATION, DiffMass)
     - baseline/WORKER.md, skills/*/SKILL.md, UPSTREAM.md (inanna-malick/agent-skills@e148f75)
     - archive/v0-sbpl-cage:docs/sheets/SPEC.md & sheet.css (house palette, 3-ink grammar, Rule 6)
@@ -35,7 +35,7 @@
     position: relative;
     width: 1600px;
     display: grid;
-    grid-template-columns: 32px 1168px 400px;
+    grid-template-columns: 32px 1168px 398px;
     background:
       linear-gradient(var(--quiet) 1px, transparent 1px) 0 0 / 100% 80px,
       linear-gradient(90deg, var(--quiet) 1px, transparent 1px) 0 0 / 80px 100%,
@@ -346,22 +346,22 @@
             <div class="p">4 universal laws</div>
           </div>
           <div class="bay">
-            <div class="k"><span>UPSTREAM</span><span>e148f75</span></div>
+            <div class="k"><span>PINNED</span><span>e148f75</span></div>
             <div class="cmd">write-plans</div>
             <div class="p">causal cold plans</div>
           </div>
           <div class="bay">
-            <div class="k"><span>UPSTREAM</span><span>e148f75</span></div>
+            <div class="k"><span>PINNED</span><span>e148f75</span></div>
             <div class="cmd">proptest-praxis</div>
             <div class="p">alpha(c) == model</div>
           </div>
           <div class="bay">
-            <div class="k"><span>UPSTREAM</span><span>e148f75</span></div>
+            <div class="k"><span>PINNED</span><span>e148f75</span></div>
             <div class="cmd">mutation-challenger</div>
             <div class="p">non-equiv probes</div>
           </div>
           <div class="bay">
-            <div class="k"><span>UPSTREAM</span><span>e148f75</span></div>
+            <div class="k"><span>PINNED</span><span>e148f75</span></div>
             <div class="cmd">root-and-branch</div>
             <div class="p">upslope sibling fix</div>
           </div>
@@ -405,7 +405,7 @@
       <div class="flow-line a"></div>
       <span class="pill a">gp workflows -&gt; resolve_tube_workflows() + path_floors()</span>
       <div class="flow-line a"></div>
-      <span class="pill a">gp open &lt;lane&gt; --tube &lt;00..05&gt; [--role &lt;r&gt;]</span>
+      <span class="pill a">gp open &lt;lane&gt; --tube &lt;00..05&gt; [--base &lt;ref&gt;] [--role &lt;r&gt;]</span>
       <div class="flow-line a"></div>
     </div>
 
@@ -414,7 +414,7 @@
       <div class="tab"><b>switchboard</b><span>~/.gp/board/&lt;repo--hash&gt;/&lt;lane&gt;/ + worktrees</span></div>
       <div class="box-head">
         <span class="serif">Six Named Control Tubes (00..05)</span>
-        <span class="meta">gp open / gp stage / gp board / gp close</span>
+        <span class="meta">gp open / stage / board / close / surface</span>
       </div>
       <div class="bays cols-3">
         <div class="bay">
@@ -432,13 +432,13 @@
         <div class="bay">
           <div class="k"><span>TUBE 02 // TIER-1</span><span class="tag-a">FAST LOOP</span></div>
           <div class="serif">surgical</div>
-          <div class="cmd">skills: [root-and-branch] + floors</div>
+          <div class="cmd">skills: [direct] + floors</div>
           <div class="p">intake -&gt; oracle -&gt; build -&gt; verify</div>
         </div>
         <div class="bay">
           <div class="k"><span>TUBE 03 // VISUAL</span><span class="tag-a">HEADLESS</span></div>
           <div class="serif">ui</div>
-          <div class="cmd">skills: [ui-validate, root-and-branch]</div>
+          <div class="cmd">skills: [ui-validate] + floors</div>
           <div class="p">intake -&gt; mock -&gt; human-gate -&gt; oracle -&gt; build -&gt; verify</div>
         </div>
         <div class="bay fill">
@@ -452,6 +452,7 @@
           <div class="serif">migration</div>
           <div class="cmd">skills: [real-boundary, root-and-branch]</div>
           <div class="p">intake -&gt; generate -&gt; apply -&gt; roundtrip -&gt; sync</div>
+          <div class="p">closes on live up -&gt; down -&gt; up, schema + data identical</div>
         </div>
       </div>
     </section>
@@ -462,7 +463,7 @@
       <div class="flow-line b"></div>
       <span class="pill b">gp stage -&gt; HEAD^{tree} stamp</span>
       <div class="flow-line b"></div>
-      <span class="pill b">gp close -&gt; Exit Lock + receipt.json</span>
+      <span class="pill b">gp close [--surface] -&gt; Exit Lock + receipt.json</span>
       <div class="flow-line b"></div>
     </div>
 
@@ -530,6 +531,11 @@
             <div class="cmd">effective_tube + release_valve</div>
             <div class="p">auto-pr / human-review / read-only / hold</div>
           </div>
+          <div class="bay" style="grid-column: 1 / -1">
+            <div class="k"><span>ONE-WINDOW REVIEW</span><span>UNSTAGED</span></div>
+            <div class="cmd">gp close --surface</div>
+            <div class="p">primary tree at base; commit kept at refs/gp/verified/&lt;lane&gt;</div>
+          </div>
         </div>
       </section>
 
@@ -590,6 +596,7 @@
         <li class="b"><i>3</i><b>Gate</b><em>passed (if --gate)</em></li>
         <li class="b"><i>4</i><b>Read-Only</b><em>docs only on 00/01</em></li>
         <li class="b"><i>5</i><b>Trash Rm</b><em>clean + safe cache + merged</em></li>
+        <li class="b"><i>6</i><b>Base</b><em>ancestor of lane HEAD</em></li>
         <li><i class="kept">!</i><b>Override</b><em>--force / --discard-worktree</em></li>
       </ul>
     </section>
@@ -597,7 +604,7 @@
     <section>
       <h2>State Files <small>~/.gp/board/</small></h2>
       <ul class="rows">
-        <li class="a"><i>L</i><b>lane.json</b><em>tube, role, stage, stamps</em></li>
+        <li class="a"><i>L</i><b>lane.json</b><em>tube, base, stage, surfaced</em></li>
         <li class="a"><i>B</i><b>BUNDLE.md</b><em>abs ref paths</em></li>
         <li class="b"><i>R</i><b>receipt.json</b><em>tree_sha + release_valve</em></li>
         <li><i>W</i><b>worktrees/</b><em>gp/&lt;lane&gt; branch</em></li>

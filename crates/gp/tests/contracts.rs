@@ -68,8 +68,12 @@ proptest! {
         let pa: Vec<String> = a.into_iter().map(Into::into).collect();
         let mut pb = pa.clone();
         pb.extend(extra.into_iter().map(Into::into));
-        let ra: BTreeSet<_> = resolve_tube_workflows(Some(recommended_tube(&pa)), None, &[], &pa, false).unwrap().1.into_iter().collect();
-        let rb: BTreeSet<_> = resolve_tube_workflows(Some(recommended_tube(&pb)), None, &[], &pb, false).unwrap().1.into_iter().collect();
+        // `direct` stands for an empty shelf, so it is a subset of everything.
+        let skills = |p: &[String]| -> BTreeSet<_> {
+            let (_, wf) = resolve_tube_workflows(Some(recommended_tube(p)), None, &[], p, false).unwrap();
+            wf.into_iter().filter(|w| w != "direct").collect()
+        };
+        let (ra, rb) = (skills(&pa), skills(&pb));
         prop_assert!(ra.is_subset(&rb), "A={pa:?} ({ra:?}) not subset of B={pb:?} ({rb:?})");
     }
 }
@@ -116,6 +120,20 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
         s(&["direct"])
     );
     assert!(resolve_workflows(&s(&["nonexistent"]), &[], false).is_err());
+
+    for (tube, path, want) in [
+        ("surgical", "src/util.rs", &["direct"][..]),
+        ("surgical", "web/App.tsx", &["ui-validate"]),
+        ("ui", "web/App.tsx", &["ui-validate"]),
+        (
+            "migration",
+            "db/1.sql",
+            &["real-boundary", "root-and-branch"],
+        ),
+    ] {
+        let (_, wf) = resolve_tube_workflows(Some(tube), None, &[], &s(&[path]), false).unwrap();
+        assert_eq!(wf, s(want), "{tube} {path}");
+    }
 
     assert_eq!(
         resolve_tube_workflows(Some("design"), None, &[], &s(&["web/App.tsx"]), false)
@@ -196,7 +214,15 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
     assert_eq!(recommended_tube(&not_ci), "surgical");
 
     let gp_home = resolve_gp_home();
-    let bundle = compile_bundle(&gp_home, &s(&["proptest-praxis"])).unwrap();
+    for (tube, demanded) in [
+        (Some("migration"), true),
+        (Some("ui"), false),
+        (None, false),
+    ] {
+        let bundle = compile_bundle(&gp_home, tube, &s(&["direct"])).unwrap();
+        assert_eq!(bundle.contains("up -> down -> up"), demanded, "{tube:?}");
+    }
+    let bundle = compile_bundle(&gp_home, None, &s(&["proptest-praxis"])).unwrap();
     assert!(
         bundle.contains(
             &gp_home
@@ -838,6 +864,13 @@ fn stacked_base_excludes_parent_commits_from_every_measurement() {
     let err = gp(&repo, open).unwrap_err();
     assert!(err.contains("not an ancestor"), "{err}");
     assert!(!wt.with_file_name("late").exists());
+
+    // A refused `open` leaves no branch or worktree behind.
+    gp(&repo, &["open", "pilot", "--in-place"]).unwrap();
+    let err = gp(&repo, &["open", "pilot"]).unwrap_err();
+    assert!(err.contains("already open"), "{err}");
+    assert_eq!(git_out(&repo, &["branch", "--list", "gp/pilot"]), "");
+    assert!(!wt.with_file_name("pilot").exists());
 }
 
 #[test]
@@ -847,7 +880,7 @@ fn surface_shows_verified_lane_as_one_unstaged_review() {
     let modes: [(&str, &[&str]); 3] = [
         ("detached", &["--surface"]),
         ("trashed", &["--surface", "--remove-worktree"]),
-        ("inplace", &["--surface", "--in-place"]),
+        ("inplace", &["--in-place"]),
     ];
     for (lane, flags) in modes {
         let tmp = TempDir::new().unwrap();
@@ -875,11 +908,33 @@ fn surface_shows_verified_lane_as_one_unstaged_review() {
         git_ok(&wt, &["mv", "old.txt", "new.txt"]);
         let verified = commit_file(&wt, "src/new.rs", "pub fn n() {}\n");
 
-        let close = [&["close", lane, "--gate", "true"], flags].concat();
-        let receipt = gp_json(&repo, &close);
-        assert_eq!(receipt["surface"]["files_changed"], 8, "{lane}");
-
         let pin = format!("refs/gp/verified/{lane}");
+        let close = [&["close", lane, "--gate", "true"], flags].concat();
+        if !in_place {
+            // This hook fails only after the primary tree has switched, which must still roll back.
+            let hook = repo.join(".git/hooks/post-checkout");
+            fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            fs::write(&hook, "#!/bin/sh\ntest -f .git\n").unwrap();
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            let err = gp(&repo, &close).unwrap_err();
+            assert!(err.contains("rolled back"), "{err}");
+            for (tree, on) in [(&repo, "main"), (&wt, &branch)] {
+                assert_eq!(git_out(tree, &["branch", "--show-current"]), on);
+                assert_eq!(git_out(tree, &["status", "--porcelain"]), "");
+            }
+            assert_eq!(git_out(&repo, &["for-each-ref", &pin]), "");
+            assert_eq!(gp_json(&repo, &["board"])[0]["status"], "open");
+            fs::remove_file(&hook).unwrap();
+        }
+        let receipt = gp_json(&repo, &close);
+        let mut surface = receipt["surface"].clone();
+        if in_place {
+            // The lane's tip is its branch, wherever the primary tree has moved since.
+            git_ok(&repo, &["checkout", "-q", "main"]);
+            surface = gp_json(&repo, &["surface", lane]);
+        }
+        assert_eq!(surface["files_changed"], 8, "{lane}");
+
         assert_eq!(git_out(&repo, &["branch", "--show-current"]), branch);
         assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]), base);
         assert_eq!(git_out(&repo, &["rev-parse", &pin]), verified);
@@ -899,11 +954,27 @@ fn surface_shows_verified_lane_as_one_unstaged_review() {
         }
         let board = fs::read_dir(repo.with_file_name("state").join("board"));
         let ldir = board.unwrap().next().unwrap().unwrap().path().join(lane);
-        let rec: serde_json::Value =
+        let mut rec: serde_json::Value =
             serde_json::from_slice(&fs::read(ldir.join("lane.json")).unwrap()).unwrap();
-        assert_eq!(rec["verified_ref"], *pin);
-        assert_eq!(rec["verified_sha"], *verified);
+        assert_eq!(rec["surfaced"]["verified_ref"], *pin);
+        assert_eq!(rec["surfaced"]["verified_sha"], *verified);
         assert_eq!(rec["trashed_to"], receipt["trashed_to"]);
+
+        // Losing the record to an unknown key would let this repin the ref to the bare base.
+        rec["unknown_key"] = serde_json::json!({"nested": 1});
+        fs::write(ldir.join("lane.json"), rec.to_string()).unwrap();
+        let err = gp(&repo, &["surface", lane, "--force"]).unwrap_err();
+        assert!(err.contains("already surfaced"), "{err}");
+        assert_eq!(git_out(&repo, &["rev-parse", &pin]), verified);
+        let row = &gp_json(&repo, &["board", "--all"])[0];
+        for key in ["head_sha", "files_changed", "src_added", "release_valve"] {
+            assert_eq!(row[key], receipt[key], "{lane} {key}");
+        }
+        if in_place {
+            git_ok(&repo, &["reset", "-q", "--hard", &pin]);
+            gp(&repo, &["surface", lane]).unwrap();
+            assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]), base);
+        }
 
         // Committing the review reproduces the verified tree; surfacing again must not discard that commit.
         git_ok(&repo, &["commit", "-qam", "reviewed"]);
@@ -911,6 +982,15 @@ fn surface_shows_verified_lane_as_one_unstaged_review() {
         if !in_place {
             let err = gp(&repo, &["surface", lane, "--force"]).unwrap_err();
             assert!(err.contains("not the lane's commit"), "{err}");
+        }
+        if lane == "detached" {
+            git_ok(&repo, &["checkout", "-q", "main"]);
+            fs::write(wt.join("wip.txt"), "wip\n").unwrap();
+            let err = gp(&repo, &["open", lane]).unwrap_err();
+            assert!(err.contains("uncommitted changes (wip.txt)"), "{err}");
+            fs::remove_file(wt.join("wip.txt")).unwrap();
+            gp(&repo, &["open", lane]).unwrap();
+            assert_eq!(git_out(&wt, &["branch", "--show-current"]), branch);
         }
     }
 }
@@ -957,6 +1037,21 @@ fn surface_refusals_leave_both_worktrees_and_refs_untouched() {
     let kept = fs::read_to_string(repo.join("prod.env")).unwrap();
     assert_eq!(kept, "HUMAN=1\n");
     fs::remove_file(repo.join("prod.env")).unwrap();
+    fs::create_dir(repo.join("prod.env")).unwrap();
+    fs::write(repo.join("prod.env/key"), "HUMAN=1\n").unwrap();
+    refuses(&close_surface, "prod.env/key");
+    fs::remove_dir_all(repo.join("prod.env")).unwrap();
+
+    // Here the checkout itself fails, after the lane worktree has already let go of the branch.
+    fs::write(repo.join(".git/index.lock"), "").unwrap();
+    refuses(&close_surface, "rolled back");
+    fs::remove_file(repo.join(".git/index.lock")).unwrap();
+    let wt_s = wt.to_str().unwrap();
+    git_ok(&repo, &["worktree", "lock", wt_s]);
+    refuses(&close_surface, "is locked");
+    let discard = ["--remove-worktree", "--discard-worktree", "--force"];
+    refuses(&[&["close", "lane"], &discard[..]].concat(), "is locked");
+    git_ok(&repo, &["worktree", "unlock", wt_s]);
 
     let red = ["close", "lane", "--gate", "false", "--force"];
     refuses(
@@ -967,7 +1062,19 @@ fn surface_refusals_leave_both_worktrees_and_refs_untouched() {
     gp(&repo, &red).unwrap();
     refuses(&surface, "gate failed");
 
+    // Cleaning the tree afterwards does not launder a receipt that was closed dirty.
+    fs::write(wt.join("prod.env"), "EDITED=1\n").unwrap();
     gp(&repo, &["close", "lane", "--force"]).unwrap();
+    git_ok(&wt, &["checkout", "-q", "--", "."]);
+    refuses(&surface, "uncommitted files");
+    gp(&repo, &["close", "lane", "--force"]).unwrap();
+
+    let gone = wt.with_file_name("gone");
+    fs::rename(&wt, &gone).unwrap();
+    let err = gp(&repo, &forced).unwrap_err();
+    assert!(err.contains("missing on disk"), "{err}");
+    fs::rename(&gone, &wt).unwrap();
+
     fs::write(wt.join("late.txt"), "late\n").unwrap();
     refuses(&forced, "lane worktree");
     commit_file(&wt, "late.txt", "late\n");
@@ -975,6 +1082,19 @@ fn surface_refusals_leave_both_worktrees_and_refs_untouched() {
     fs::write(wt.join("local.env"), "K=1\n").unwrap();
     refuses(&remove, "local.env");
     fs::remove_file(wt.join("local.env")).unwrap();
+
+    let tip = git_out(&wt, &["rev-parse", "HEAD"]);
+    fs::create_dir(wt.join("sub")).unwrap();
+    let link = format!("160000,{tip},sub");
+    git_ok(&wt, &["update-index", "--add", "--cacheinfo", &link]);
+    git_ok(&wt, &["commit", "-qm", "sub"]);
+    refuses(&forced, "sub is a submodule");
+    // Off its base, a lane would show that base's own commits as reversions.
+    git_ok(&wt, &["reset", "-q", "--hard", &format!("{tip}~3")]);
+    git_ok(&wt, &["commit", "-qm", "sibling", "--allow-empty"]);
+    refuses(&forced, "not an ancestor");
+    refuses(&["close", "lane", "--force"], "not an ancestor");
+    git_ok(&wt, &["reset", "-q", "--hard", &tip]);
 
     gp(&repo, &remove).unwrap();
     assert!(!wt.exists());

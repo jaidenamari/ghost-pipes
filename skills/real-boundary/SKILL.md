@@ -1,6 +1,6 @@
 ---
 name: real-boundary
-description: Verify OS, TTY, service, and time-window seams against their real runtime boundaries instead of mocks or host-OS assumptions.
+description: Verify OS, TTY, service, schema-migration, and time-window seams against their real runtime boundaries instead of mocks or host-OS assumptions.
 ---
 
 # Real-Boundary Verification
@@ -33,7 +33,15 @@ macOS ships BSD userland (`sed -i ''`, `rm`, `stat -f`, `date -r`); Linux server
   ```
   Then execute the installed path directly (not `./target/release/...`) to confirm launch succeeds.
 
-## 4. Data and time-window views
+## 4. Schema migrations
+
+A migration that applies once proves nothing about its way back. Before closing, run `up -> down -> up` live on a disposable database of the target engine and version, seeded with rows that predate the migration. SQLite never stands in for Postgres or MySQL:
+
+- **Snapshot from the catalog:** dump columns (type, nullability, default, collation), constraints, and indexes from the live engine before the first `up`, after it, after `down`, and after the second `up`. ORM models and generated SQL are not evidence.
+- **Compare both ways:** `down` restores the original schema and rows, and the second `up` yields columns, constraints, indexes, and data invariants (row counts, foreign keys, backfilled values) identical to the first.
+- **Name any loss:** if `down` must drop data, state exactly which columns or rows in the handoff receipt.
+
+## 5. Data and time-window views
 
 Default dashboards and queries often silently filter to recent slices (e.g. last `24h` or `72h`), masking pagination, archival, and timezone bugs:
 

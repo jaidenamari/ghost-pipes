@@ -60,6 +60,8 @@ pub struct TubeSpec {
     pub read_only_code: bool,
     pub skills: &'static str,
     pub stages: &'static str,
+    /// Proof this tube demands on top of its skills, written into the bundle.
+    pub rule: Option<&'static str>,
 }
 
 const fn t(
@@ -77,8 +79,17 @@ const fn t(
         read_only_code,
         skills,
         stages,
+        rule: None,
     }
 }
+
+/// Written into every migration bundle, since a clean `up` alone never proves the way back.
+const MIGRATION_RULE: &str = "\
+Before closing, run the migration live on a disposable database of the target engine: `up -> down -> up`.
+
+- After `down`, the schema and pre-existing rows match the state before the first `up`.
+- After the second `up`, columns, constraints, indexes, and data invariants are identical to those after the first.
+- Report the commands and both comparisons. A dry run, generated SQL, or a single `up` is not proof.";
 
 pub const TUBES: &[TubeSpec] = &[
     t(
@@ -102,7 +113,7 @@ pub const TUBES: &[TubeSpec] = &[
         "surgical",
         "Tier-1 Fast Loop",
         false,
-        "root-and-branch",
+        "direct",
         "intake->oracle->build->verify",
     ),
     t(
@@ -110,7 +121,7 @@ pub const TUBES: &[TubeSpec] = &[
         "ui",
         "Visual Fidelity",
         false,
-        "ui-validate,root-and-branch",
+        "ui-validate",
         "intake->mock->human-gate->oracle->build->verify",
     ),
     t(
@@ -121,14 +132,17 @@ pub const TUBES: &[TubeSpec] = &[
         "write-plans,proptest-praxis,mutation-challenger,root-and-branch",
         "intake->spec->oracle->build->verify->critic",
     ),
-    t(
-        "05",
-        "migration",
-        "Schema & Round-Trip",
-        false,
-        "real-boundary,root-and-branch",
-        "intake->generate->apply->roundtrip->sync",
-    ),
+    TubeSpec {
+        rule: Some(MIGRATION_RULE),
+        ..t(
+            "05",
+            "migration",
+            "Schema & Round-Trip",
+            false,
+            "real-boundary,root-and-branch",
+            "intake->generate->apply->roundtrip->sync",
+        )
+    },
 ];
 
 pub const CATALOG: &[(&str, &str)] = &[
@@ -408,7 +422,8 @@ pub fn resolve_tube_workflows(
 ) -> Result<(Option<String>, Vec<String>), String> {
     let mut out: Vec<String> = Vec::new();
     let mut push_uniq = |s: &str| {
-        if !out.iter().any(|x| x == s) {
+        // `direct` names the empty shelf, so only an exact request keeps it beside other skills.
+        if (exact || s != "direct") && !out.iter().any(|x| x == s) {
             out.push(s.into());
         }
     };
@@ -436,9 +451,7 @@ pub fn resolve_tube_workflows(
                 allow_floors = allow_floors && fl_ok;
             }
         } else if CATALOG.iter().any(|(n, _)| n == item) {
-            if exact || item != "direct" {
-                push_uniq(item);
-            }
+            push_uniq(item);
         } else {
             return Err(format!("unknown workflow or tube '{item}'"));
         }
@@ -490,10 +503,19 @@ pub fn rewrite_skill_references(content: &str, gp_home: &Path, skill: &str) -> S
     out
 }
 
-pub fn compile_bundle(gp_home: &Path, workflows: &[String]) -> Result<String, String> {
+pub fn compile_bundle(
+    gp_home: &Path,
+    tube: Option<&str>,
+    workflows: &[String],
+) -> Result<String, String> {
     let read =
         |p: PathBuf| fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()));
     let mut parts: Vec<String> = vec![read(gp_home.join("baseline/WORKER.md"))?.trim_end().into()];
+    if let Some(spec) = tube.and_then(find_tube)
+        && let Some(rule) = spec.rule
+    {
+        parts.push(format!("# Tube {} {}\n\n{rule}", spec.code, spec.name));
+    }
     for wf in workflows.iter().filter(|w| w.as_str() != "direct") {
         let raw = read(gp_home.join("skills").join(wf).join("SKILL.md"))?;
         parts.push(
@@ -524,11 +546,16 @@ pub fn prepare_imbue(
     let gp_home = absolutize(gp_home)?;
     let cwd = absolutize(cwd)?;
     let (tube, workflows) = (&resolved.0, &resolved.1);
-    let bundle = compile_bundle(&gp_home, workflows)?;
+    let bundle = compile_bundle(&gp_home, tube.as_deref(), workflows)?;
     let bundle_path = if let Some(p) = bundle_out {
         absolutize(p)?
     } else {
-        let key = format!("{}::{}", gp_home.display(), workflows.join(","));
+        let key = format!(
+            "{}::{}::{}",
+            gp_home.display(),
+            tube.as_deref().unwrap_or("-"),
+            workflows.join(",")
+        );
         gp_state_dir()?
             .join("bundles")
             .join(format!("{}.md", fnv1a_hex8(&key)))
