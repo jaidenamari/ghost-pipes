@@ -508,7 +508,14 @@ pub fn prepare_imbue(
     let mut add = |xs: &[&str]| v.extend(xs.iter().map(|s| (*s).to_string()));
     match harness {
         Harness::Omp => {
-            add(&["omp", "--no-skills", "--append-system-prompt", &bstr]);
+            add(&[
+                "omp",
+                "--cwd",
+                &cwd_s,
+                "--no-skills",
+                "--append-system-prompt",
+                &bstr,
+            ]);
             for wf in workflows.iter().filter(|w| w.as_str() != "direct") {
                 add(&[
                     "--skill",
@@ -521,18 +528,20 @@ pub fn prepare_imbue(
             if let Some(x) = e {
                 add(&["--thinking", x]);
             }
-            if let Some(t) = task {
+            if let Some(t) = task.filter(|t| !t.is_empty()) {
                 push_positional(&mut v, t);
             }
         }
         Harness::Claude => {
+            // Place variadic `--add-dir <directories...>` before `--append-system-prompt-file`
+            // and guard the positional prompt with `--` so `--add-dir` never swallows `--task`.
             add(&[
                 "claude",
                 "--disable-slash-commands",
-                "--append-system-prompt-file",
-                &bstr,
                 "--add-dir",
                 &sdir,
+                "--append-system-prompt-file",
+                &bstr,
             ]);
             if let Some(x) = m {
                 add(&["--model", x]);
@@ -540,8 +549,8 @@ pub fn prepare_imbue(
             if let Some(x) = e {
                 add(&["--effort", x]);
             }
-            if let Some(t) = task {
-                push_positional(&mut v, t);
+            if let Some(t) = task.filter(|t| !t.is_empty()) {
+                add(&["--", t]);
             }
         }
         Harness::Agy => {
@@ -563,7 +572,8 @@ pub fn prepare_imbue(
                 add(&["-m", x]);
             }
             if let Some(x) = e {
-                add(&["-c", &format!("model_reasoning_effort=\"{x}\"")]);
+                let q = serde_json::to_string(x).map_err(|err| format!("effort: {err}"))?;
+                add(&["-c", &format!("model_reasoning_effort={q}")]);
             }
             push_positional(&mut v, &inline());
         }

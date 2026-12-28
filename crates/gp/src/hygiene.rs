@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    checkout_root, diff_changed_paths, git, git_bytes, git_status_z, has_ext, verify_commit,
+    checkout_root, diff_changed_paths, git, git_bytes, git_ok, git_status_z, has_ext, verify_commit,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -67,6 +67,17 @@ fn supports_dash_comment(path: &str) -> bool {
         path,
         &[
             "sql", "lua", "hs", "lhs", "elm", "ada", "adb", "ads", "vhd", "vhdl",
+        ],
+    )
+}
+
+fn rejects_hash_comment(path: &str) -> bool {
+    has_ext(
+        path,
+        &[
+            "rs", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "html", "htm", "css",
+            "scss", "less", "c", "h", "cc", "cpp", "cxx", "hpp", "go", "java", "kt", "kts",
+            "swift", "cs", "dart", "zig", "json", "jsonc",
         ],
     )
 }
@@ -147,15 +158,22 @@ pub fn run_hygiene(
     let mut findings = Vec::new();
     let claude = root.join("CLAUDE.md");
     if root.join("AGENTS.md").is_file() {
-        if claude.is_file() {
-            let txt = fs::read_to_string(&claude).map_err(|e| format!("read CLAUDE.md: {e}"))?;
-            if txt.trim() != "@AGENTS.md" {
-                findings
-                    .push("CLAUDE.md must be exactly '@AGENTS.md' when AGENTS.md exists".into());
+        let claude_tracked = git_ok(&root, &["ls-files", "--error-unmatch", "CLAUDE.md"]);
+        let claude_ignored = !claude_tracked && git_ok(&root, &["check-ignore", "-q", "CLAUDE.md"]);
+        if !claude_ignored {
+            if claude.is_file() {
+                let txt =
+                    fs::read_to_string(&claude).map_err(|e| format!("read CLAUDE.md: {e}"))?;
+                if txt.trim() != "@AGENTS.md" {
+                    findings.push(
+                        "CLAUDE.md must be exactly '@AGENTS.md' when AGENTS.md exists".into(),
+                    );
+                }
+            } else {
+                findings.push(
+                    "CLAUDE.md is missing (must be '@AGENTS.md' when AGENTS.md exists)".into(),
+                );
             }
-        } else {
-            findings
-                .push("CLAUDE.md is missing (must be '@AGENTS.md' when AGENTS.md exists)".into());
         }
     }
 
@@ -257,45 +275,60 @@ fn scan_added_line(file: &str, added: &str, findings: &mut Vec<String>) {
 }
 
 fn extract_comment<'a>(file: &str, line: &'a str) -> Option<&'a str> {
-    let allow_dash = supports_dash_comment(file);
+    let dash_comments = supports_dash_comment(file);
+    let hash_comments = !rejects_hash_comment(file);
     let t = line.trim_start();
     if !t.starts_with("#[") && !t.starts_with("#!") {
-        for pfx in ["//", "/*", "*", "<!--", "#"] {
+        for pfx in ["//", "/*", "<!--"] {
             if let Some(rest) = t.strip_prefix(pfx) {
                 return Some(rest);
             }
         }
-        if allow_dash && let Some(rest) = t.strip_prefix("--") {
+        if t == "*" || t.starts_with("* ") || t.starts_with("*\t") {
+            return Some(&t[1..]);
+        }
+        if hash_comments && let Some(rest) = t.strip_prefix('#') {
+            return Some(rest);
+        }
+        if dash_comments && let Some(rest) = t.strip_prefix("--") {
             return Some(rest);
         }
     }
-    let (mut sq, mut dq, mut esc, b) = (false, false, false, line.as_bytes());
+    let (mut sq, mut dq, mut bt, mut esc, b) = (false, false, false, false, line.as_bytes());
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
         if esc {
             esc = false;
-        } else if c == b'\\' && (sq || dq) {
+        } else if c == b'\\' && (sq || dq || bt) {
             esc = true;
-        } else if c == b'"' && !sq {
+        } else if c == b'"' && !sq && !bt {
             dq = !dq;
-        } else if c == b'\'' && !dq {
+        } else if c == b'`' && !sq && !dq {
+            if bt {
+                bt = false;
+            } else if has_closing_quote(b, i + 1, b'`') {
+                bt = true;
+            }
+        } else if c == b'\'' && !dq && !bt {
             if sq {
                 sq = false;
-            } else if !is_rust_lifetime(b, i) && has_closing_squote(b, i + 1) {
+            } else if !is_rust_lifetime(b, i) && has_closing_quote(b, i + 1, b'\'') {
                 sq = true;
             }
-        } else if !sq && !dq {
+        } else if !sq && !dq && !bt {
             if b[i..].starts_with(b"//") || b[i..].starts_with(b"/*") {
                 return Some(&line[i + 2..]);
             }
             if b[i..].starts_with(b"<!--") {
                 return Some(&line[i + 4..]);
             }
-            if allow_dash && b[i..].starts_with(b"--") && i > 0 && b[i - 1].is_ascii_whitespace() {
+            if dash_comments && b[i..].starts_with(b"--") && i > 0 && b[i - 1].is_ascii_whitespace()
+            {
                 return Some(&line[i + 2..]);
             }
-            if c == b'#'
+            if hash_comments
+                && c == b'#'
                 && i > 0
                 && b[i - 1].is_ascii_whitespace()
                 && !matches!(b.get(i + 1), Some(b'[' | b'!'))
@@ -317,14 +350,14 @@ fn is_rust_lifetime(b: &[u8], i: usize) -> bool {
     len > 0 && after[0].is_ascii_alphabetic() && after.get(len) != Some(&b'\'')
 }
 
-fn has_closing_squote(b: &[u8], mut i: usize) -> bool {
+fn has_closing_quote(b: &[u8], mut i: usize, quote: u8) -> bool {
     let mut esc = false;
     while i < b.len() {
         if esc {
             esc = false;
         } else if b[i] == b'\\' {
             esc = true;
-        } else if b[i] == b'\'' {
+        } else if b[i] == quote {
             return true;
         }
         i += 1;

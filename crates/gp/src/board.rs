@@ -79,6 +79,8 @@ pub struct CloseArgs {
     #[arg(long)]
     pub gate: Option<String>,
     #[arg(long)]
+    pub in_place: bool,
+    #[arg(long)]
     pub remove_worktree: bool,
     #[arg(long)]
     pub discard_worktree: bool,
@@ -650,11 +652,20 @@ fn trash_worktree(
 
 pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     validate_ident(&opts.lane, "lane")?;
+    if opts.in_place && opts.remove_worktree {
+        return Err("cannot combine --in-place with --remove-worktree".into());
+    }
     let ident = repo_identity(&opts.repo)?;
     let state = gp_state_dir()?;
     let ldir = state.join("board").join(&ident.board_key).join(&opts.lane);
     let lfile = ldir.join("lane.json");
     let mut rec: LaneRecord = read_json(&lfile)?;
+    if opts.in_place && !rec.in_place {
+        return Err(format!(
+            "lane '{}' is a worktree lane (not opened with --in-place); omit --in-place to close it",
+            opts.lane
+        ));
+    }
     if rec.status == "closed" && !opts.force {
         return Err(format!(
             "lane '{}' is already closed; pass --force to re-close",

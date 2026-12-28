@@ -1,14 +1,48 @@
 # Ghost Pipes (`gp`)
 
-Ghost Pipes is a vendor- and harness-agnostic workflow shelf paired with a single-binary Rust CLI (`gp`) for deterministic control tubes, role-scoped worker imbuing, collision-safe worktree lanes, and an unforgeable Exit Lock.
+Ghost Pipes is a single-binary Rust CLI and vendor-agnostic workflow shelf that compiles task-scoped agent instructions for `claude`, `codex`, `omp`, and `agy` with zero ambient skill leakage. It tracks feature lanes (in-place or in isolated git worktrees) and seals completed work behind a deterministic diff-hygiene and post-gate Exit Lock.
 
-## Architecture
+## Install (1 command)
 
-![Ghost Pipes v2 architecture](docs/sheets/ghost-pipes.png)
+```sh
+cargo install --path crates/gp && gp doctor
+```
 
-Source sheet: [docs/sheets/ghost-pipes.html](docs/sheets/ghost-pipes.html).
+All baseline rules and skills are embedded in the `gp` binary and auto-materialized on first run to `$XDG_DATA_HOME/ghost-pipes/assets/<version>-<hash>/` (or `~/.local/share/ghost-pipes/assets/<version>-<hash>/`), so every harness receives real on-disk `SKILL.md` and `references/*.md` paths with no separate setup. Set `GP_HOME` or place files under `~/.local/share/ghost-pipes/` to override.
 
-## Six Named Control Tubes (`--tube <name>`)
+## Quick Start: In-Place Branch Pilot (Monorepos with `node_modules` / `.env`)
+
+Use `--in-place` when staying in a warm checkout that already has `node_modules`, build caches, or gitignored `.env` files:
+
+```sh
+# 1. Start tracking your current feature branch checkout
+gp open my-task --in-place --tube surgical --goal "Fix billing edge case"
+
+# 2. Launch your preferred harness imbued with the right tube + path-floor skills
+gp imbue --harness claude --tube surgical --for api/src/billing.ts --task "Fix billing edge case"
+# Also works with: --harness codex | --harness omp | --harness agy
+
+# 3. Record stage checkpoints and verify diff hygiene anytime
+gp stage my-task build --role builder --note "edge case fixed"
+gp hygiene --base HEAD~1
+
+# 4. Seal the lane behind Exit Lock (checks hygiene, post-gate tree cleanliness, and gate exit)
+gp close my-task --in-place --gate "npm test"
+```
+
+## Quick Start: Isolated Worktree Lane
+
+Use worktree lanes (the default, without `--in-place`) for clean parallel tasks or repos where lightweight checkouts build quickly:
+
+```sh
+gp open fix-parser --tube core --role builder --harness claude --goal "Harden frame decoder"
+gp board --all
+gp close fix-parser --gate "cargo test" --remove-worktree
+```
+
+> **Tip for worktrees with `.env` files:** copy or symlink your local `.env` into the new worktree (`~/.gp/worktrees/<repo>/<lane>`); `gp close --remove-worktree` refuses to remove a worktree that still contains `.env`, `.key`, `.pem`, `.db`, or other non-cache gitignored files.
+
+## Six Control Tubes & Roles
 
 | Tube | Name | Tier | Skills | Stages |
 | --- | --- | --- | --- | --- |
@@ -19,55 +53,23 @@ Source sheet: [docs/sheets/ghost-pipes.html](docs/sheets/ghost-pipes.html).
 | `04` | `core` | Property & Falsifier Swarms | `write-plans, proptest-praxis, mutation-challenger, root-and-branch` (+ floors) | `intake -> spec -> oracle -> build -> verify -> critic` |
 | `05` | `migration` | Schema & Round-Trip | `real-boundary, root-and-branch` (+ floors) | `intake -> generate -> apply -> roundtrip -> sync` |
 
-`recommended_tube` uses monotonic precedence **`core > migration > ui > surgical`**, so adding a riskier path never drops skills. On `--tube core`, pass `--role <author|oracle|builder|critic>` (`spec` aliases `author`) to keep disjoint worker contexts lean.
+- **Monotonic path floors (`--for <paths>` / `--diff <rev>`):** `recommended_tube` follows `core > migration > ui > surgical`, adding `ui-validate` for UI files and `real-boundary` for migrations, services, Dockerfiles, and PTY code (bypass with `--exact`).
+- **Disjoint roles on `--tube core`:** pass `--role <author|oracle|builder|critic>` (`spec` aliases `author`) so each worker receives only its lane skills (`author`: `write-plans`, `oracle`: `proptest-praxis`, `builder`: `proptest-praxis, root-and-branch`, `critic`: `mutation-challenger`).
 
-## Quick Start
+## Exit Lock & `gp trash` Safety Net
+
+`gp close` stamps `tree_sha` (`HEAD^{tree}` when clean) and 4-state `gate_status` (`passed | failed | skipped | unavailable`) into `receipt.json`, re-verifying status and `HEAD^{tree}` *after* `--gate` runs. Without `--force`, it refuses uncommitted/`skip-worktree`/gate-mutated edits, failed `gp hygiene` (bare `TODO`/`FIXME`, scratch `*.bak|orig|tmp`, invalid `--base`, or non-gitignored `CLAUDE.md != @AGENTS.md`), failed gates, non-doc edits on Tier-0 read-only tubes (`design`/`discovery`), or re-closing.
+
+`--remove-worktree` never runs permanent `rm -rf`: it moves the worktree to `~/.gp/trash/` only after verifying it is unlocked, clean (zero uncommitted or `skip-worktree` edits), merged (ancestor or squash/rebase tree-equivalent), and free of non-cache gitignored files (allowing only regenerable caches like `target/` or `node_modules/` with zero `.env`/key/local/db files inside, listing exact blocking paths otherwise). Inspect or purge trashed worktrees anytime:
 
 ```sh
-cargo build --release
-rm -f ~/.local/bin/gp && install -m 0755 target/release/gp ~/.local/bin/gp && codesign -f -s - ~/.local/bin/gp
-
-# Print self-describing skill guide
-gp --skill
-
-# Resolve tubes, roles, and monotonic path floors
-gp workflows --for migrations/001.sql web/app.tsx
-gp workflows --tube core --role critic --for deploy/api.service --json
-
-# Imbue and exec a harness in-place (preserving foreground TTY)
-gp imbue --harness claude --tube core --role builder --for crates/gp/src/main.rs --print-argv
-gp imbue --harness omp --tube surgical --task "Close framing edge cases"
-
-# Switchboard lifecycle (also works from inside linked worktrees and bare+worktree repos)
-gp open fix-parser --tube surgical --harness claude --goal "Close framing edge cases"
-gp stage fix-parser build --role builder --note "parser hardened"
-gp board --all
-gp close fix-parser --gate "cargo test" --remove-worktree
-gp trash list && gp trash empty
-
-# Fast deterministic diff hygiene
-gp hygiene --base HEAD~1 --strict-mass
+gp trash list
+gp trash empty
 ```
 
-## Exit Lock (`gp close`)
+## Architecture & Reference
 
-`gp close` stamps `tree_sha` (`HEAD^{tree}` on a clean tree) and 4-state `gate_status` (`passed | failed | skipped | unavailable`) into `receipt.json`, re-checking status and `HEAD^{tree}` *after* `--gate` runs. Unless `--force` is passed, it refuses to close if:
-
-1. The worktree has uncommitted, `skip-worktree`, or gate-mutated edits (commit first so `tree_sha` matches what the gate checked; under `--force`, stamps the post-gate working tree and sets `dirty: true`),
-2. `gp hygiene` fails (invalid `--base`, missing/mismatched `CLAUDE.md`, bare `TODO`/`FIXME` without `#<digits>` immune to user diff config and pure renames, scratch files `*.bak|*.orig|*.tmp`, or `--strict-mass`),
-3. `--gate` was supplied and `gate_status != "passed"` (signal kills record `128 + signal` as `"failed"`; `126`/`127` or spawn errors record `"unavailable"`),
-4. A Tier-0 read-only tube (`design` or `discovery`) touched, renamed, or created any non-doc file outside `*.md|html|png|svg`, `docs/**`, `specs/**`, `notes/**`, `research/**`, or
-5. The lane is already closed.
-
-`--remove-worktree` moves the worktree into `~/.gp/trash/` (never permanent `rm -rf`; inspect/clear via `gp trash [list|empty]`) *before* writing `receipt.json`, and only when the worktree is unlocked, has zero uncommitted/`skip-worktree` edits, zero non-cache gitignored files (allowing only whole-directory compiler/package caches like `target/`, `node_modules/`, `.cache/` with zero `.env`/key/local/db files inside, plus `.DS_Store`, while listing exact paths that would be lost), and commits are merged (ancestor or squash/rebase tree-equivalent). Pass `--discard-worktree` to explicitly override.
-
-## Asset Resolution
-
-`gp` resolves its shelf (`baseline/`, `skills/`, `templates/`) in order:
-
-1. `$GP_HOME`
-2. `~/.local/share/ghost-pipes` (when present)
-3. Compile-time repository root
+Run `gp --skill` for the full command reference, or view the [architecture sheet](docs/sheets/ghost-pipes.html) ([PNG](docs/sheets/ghost-pipes.png)).
 
 ## License
 

@@ -10,11 +10,11 @@ use gp::board::{
     short_sha, stage_lane,
 };
 use gp::hygiene::run_hygiene;
-use gp::resolve_gp_home;
 use gp::workflows::{
     CATALOG, Harness, Role, TUBES, WorkflowOpts, diff_paths, exec_in_place, parse_workflow_csv,
     path_floors, prepare_imbue, recommended_tube, resolve_tube_workflows,
 };
+use gp::{resolve_gp_home, run_doctor};
 
 const SKILL_GUIDE: &str = "\
 # Ghost Pipes (`gp`) — Workflow Shelf, Control Tubes & Exit Lock
@@ -42,13 +42,15 @@ const SKILL_GUIDE: &str = "\
   `        [--for <path>...] [--harness <h>] [--goal <text>] [--in-place] [--force] [--exact] [--json]`
 - `gp stage <lane> <stage> [--repo <dir>] [--role <r>] [--note <text>] [--json]`
 - `gp board [--repo <dir>] [--all] [--json]`
-- `gp close <lane> [--repo <dir>] [--gate <cmd>] [--remove-worktree] [--discard-worktree] [--force] [--json]`
+- `gp close <lane> [--repo <dir>] [--gate <cmd>] [--in-place] [--remove-worktree] [--discard-worktree] [--force] [--json]`
   Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`) after verifying post-gate tree cleanliness.
   Refuses uncommitted/skip-worktree/gate-mutated edits, unhealthy diffs, failed gates, read-only code edits, or re-closing (`--force` overrides).
   `--remove-worktree` moves worktree into `~/.gp/trash/` (never rm -rf); refuses dirty, non-cache ignored files (listing exact paths), locked, or unmerged worktrees (`--discard-worktree` overrides).
 - `gp trash [list|empty] [--json]`
 - `gp hygiene [--repo <dir>] [--base <rev>] [--strict-mass] [--json]`
-  Checks valid `--base`, `CLAUDE.md == @AGENTS.md`, bare TODO/FIXME (immune to user diff config & pure renames), scratch files, and `test:src` diff mass.
+  Checks valid `--base`, `CLAUDE.md == @AGENTS.md` (when not gitignored), bare TODO/FIXME (immune to user diff config & pure renames), scratch files, and `test:src` diff mass.
+- `gp doctor [--json]`
+  Checks `git` version, resolved assets + all 6 skills, state/worktree/trash writability, and detected harnesses on `PATH`.
 ";
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -130,6 +132,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -161,8 +167,22 @@ fn out_json<T: Serialize>(v: &T) -> Result<(), String> {
 }
 
 fn run(cmd: Commands) -> Result<ExitCode, String> {
-    let home = resolve_gp_home();
     match cmd {
+        Commands::Doctor { json } => {
+            let rep = run_doctor();
+            if json {
+                out_json(&rep)?;
+            } else {
+                for c in &rep.checks {
+                    println!("{:<5} {:<15} {}", c.status, c.name, c.detail);
+                }
+            }
+            Ok(if rep.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
         Commands::Skill => {
             print!("{SKILL_GUIDE}");
             Ok(ExitCode::SUCCESS)
@@ -233,6 +253,7 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 &wf.for_paths,
                 wf.exact,
             )?;
+            let home = resolve_gp_home();
             let plan = prepare_imbue(
                 &home,
                 harness,
@@ -250,6 +271,7 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Open(a) => {
+            let home = resolve_gp_home();
             let r = open_lane(&home, &a)?;
             if a.json {
                 out_json(&r)?;

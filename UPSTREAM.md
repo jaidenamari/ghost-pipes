@@ -39,5 +39,5 @@ SOFTWARE.
 
 ## Design Inspiration & Credits
 
-- **Anima Labs / Astra** (`eidoverse-worlds`, `kotodama`): promise-based test laws, anti-theater test mass discipline, single-table-per-fact `AGENTS.md` contracts, and mechanical diff hygiene patterns.
 - **Inanna Malick** (`agent-skills`): refinement-mapping property testing, mutation adequacy closure, root-and-branch defect sweeps, and cold-executor planning methods.
+- **Software engineering craft**: promise-based test discipline, single-table-per-fact `AGENTS.md` contracts, and mechanical diff hygiene gates.

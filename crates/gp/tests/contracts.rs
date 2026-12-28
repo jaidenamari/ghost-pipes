@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gp::hygiene::{is_test_path, run_hygiene, scan_unified_diff};
-use gp::resolve_gp_home;
 use gp::workflows::{
     Harness, Role, WorkflowOpts, compile_bundle, prepare_imbue, recommended_tube,
     resolve_tube_workflows, resolve_workflows,
 };
+use gp::{EMBEDDED_ASSETS, resolve_gp_home};
 use proptest::prelude::*;
 use tempfile::TempDir;
 
@@ -210,6 +210,42 @@ fn workflows_tubes_roles_floors_and_imbue_contract() {
     };
     let claude = imbue(Harness::Claude, tmp.path(), Some("--danger"));
     assert!(claude.argv.windows(2).any(|w| w == ["--", "--danger"]));
+    // Claude variadic `--add-dir` must precede `--append-system-prompt-file` and guard normal tasks with `--`.
+    let claude_plain = prepare_imbue(
+        &gp_home,
+        Harness::Claude,
+        &(None, s(&["direct"])),
+        tmp.path(),
+        &WorkflowOpts::default(),
+        Some("Fix billing"),
+        Some(&out_b),
+    )
+    .unwrap();
+    let add_dir_pos = claude_plain
+        .argv
+        .iter()
+        .position(|a| a == "--add-dir")
+        .unwrap();
+    let prompt_file_pos = claude_plain
+        .argv
+        .iter()
+        .position(|a| a == "--append-system-prompt-file")
+        .unwrap();
+    assert!(add_dir_pos < prompt_file_pos);
+    assert!(
+        claude_plain
+            .argv
+            .windows(2)
+            .any(|w| w == ["--", "Fix billing"])
+    );
+    let omp = imbue(Harness::Omp, tmp.path(), Some("-task"));
+    assert!(omp.argv.windows(2).any(|w| w == ["--", "-task"]));
+    assert!(
+        omp.argv
+            .windows(2)
+            .any(|w| w[0] == "--cwd" && Path::new(&w[1]).is_absolute())
+    );
+    assert!(omp.argv.windows(2).any(|w| w == ["--thinking", "high"]));
     let codex = imbue(Harness::Codex, tmp.path(), Some("go"));
     assert!(
         codex
@@ -255,13 +291,19 @@ fn hygiene_diff_config_renames_and_language_comments() {
     let html_todo = concat!("<!-- TO", "DO: html -->");
     let sh_flag = concat!("if rg --word-regexp TO", "DO src; then exit 1; fi");
     let sql_todo = concat!("SELECT 1 -- TO", "DO: index");
+    // TS/Angular non-comment syntax must not false-positive, while closing-line comments and JSDoc still fail.
+    let ts_tpl_url = concat!("const u = `https://example.com/TO", "DO`;");
+    let ts_tpl_close = concat!("  `; // TO", "DO: after template");
+    let ts_jsdoc = concat!("  * TO", "DO: jsdoc");
+    let ng_directive = concat!("<div *ngIf=\"status === 'TO", "DO'\" #TO", "DO></div>");
     let diff = format!(
-        "+++ b/src/a.rs\n+{bare}\n+{tracked}\n+{short_lt}\n+++ b/web/a.html\n+{html_todo}\n\
+        "+++ b/src/a.rs\n+{bare}\n+{tracked}\n+{short_lt}\n+++ b/web/a.html\n+{html_todo}\n+{ng_directive}\n\
+         +++ b/web/a.ts\n+{ts_tpl_url}\n+{ts_tpl_close}\n+{ts_jsdoc}\n\
          +++ b/scripts/no.sh\n+{sh_flag}\n+++ b/db/q.sql\n+{sql_todo}\n+++ b/docs/a.md\n+{bare}\n"
     );
     let mut findings = Vec::new();
     scan_unified_diff(&diff, &mut findings);
-    assert_eq!(findings.len(), 4, "{findings:?}");
+    assert_eq!(findings.len(), 6, "{findings:?}");
     assert!(
         is_test_path("tests/a.rs")
             && is_test_path("src/x_test.go")
@@ -277,11 +319,17 @@ fn hygiene_diff_config_renames_and_language_comments() {
     let repo = tmp.path().join("app");
     init_repo(&repo, "pub fn a() {}\n");
 
-    // Invalid --base errors; missing CLAUDE.md fails; untracked .rs marker fails (kills R2-M5); git rm old.orig passes (kills R2-M6)
+    // Invalid --base errors; missing CLAUDE.md fails unless explicitly gitignored; untracked .rs fails; git rm old.orig passes
     assert!(run_hygiene(&repo, Some("HEAD~99"), false).is_err());
     fs::remove_file(repo.join("CLAUDE.md")).unwrap();
     assert!(!run_hygiene(&repo, None, false).unwrap().ok);
+    git_ok(&repo, &["rm", "-q", "CLAUDE.md"]);
+    fs::write(repo.join(".gitignore"), "CLAUDE.md\n").unwrap();
+    fs::write(repo.join("CLAUDE.md"), "# local override\n").unwrap();
+    assert!(run_hygiene(&repo, None, false).unwrap().ok);
+    fs::remove_file(repo.join(".gitignore")).unwrap();
     fs::write(repo.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+    git_ok(&repo, &["add", "CLAUDE.md"]);
 
     fs::write(repo.join("src/new.rs"), format!("{bare}\n")).unwrap();
     assert!(!run_hygiene(&repo, None, false).unwrap().ok);
@@ -577,7 +625,147 @@ fn switchboard_worktree_hygiene_exit_lock_trash_and_bare_layout() {
             .status
             .success()
     );
-    assert!(run_gp(&bm, &["close", "ip"]).status.success());
+    assert!(
+        !run_gp(&bm, &["close", "ip", "--in-place", "--remove-worktree"])
+            .status
+            .success()
+    );
+    assert!(
+        !run_gp(&repo_b, &["close", "disc", "--repo", &path_b, "--in-place"])
+            .status
+            .success()
+    );
+    assert!(
+        run_gp(&bm, &["close", "ip", "--in-place", "--gate", "true"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn embedded_assets_cold_start_and_doctor_contract() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                out.push(
+                    p.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let mut on_disk = Vec::new();
+    for sub in ["baseline", "templates", "skills"] {
+        walk(repo_root, &repo_root.join(sub), &mut on_disk);
+    }
+    on_disk.sort();
+    let mut embedded: Vec<String> = EMBEDDED_ASSETS.iter().map(|(p, _)| (*p).into()).collect();
+    embedded.sort();
+    assert_eq!(embedded, on_disk, "EMBEDDED_ASSETS drifted from repo shelf");
+
+    // Cold-start with empty HOME + XDG_DATA_HOME and no GP_HOME must materialize all skills on disk.
+    let tmp = TempDir::new().unwrap();
+    let (home, xdg, state, fake_bin) = (
+        tmp.path().join("home"),
+        tmp.path().join("xdg"),
+        tmp.path().join("state"),
+        tmp.path().join("bin"),
+    );
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_claude = fake_bin.join("claude");
+    fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+
+    let gp_bin = env!("CARGO_BIN_EXE_gp");
+    let doc = Command::new(gp_bin)
+        .args(["doctor", "--json"])
+        .env_remove("GP_HOME")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg)
+        .env("GP_STATE_DIR", &state)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(
+        doc.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let dj: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(dj["ok"].as_bool(), Some(true));
+    let checks = dj["checks"].as_array().unwrap();
+    let assets_chk = checks.iter().find(|c| c["name"] == "assets").unwrap();
+    assert!(
+        assets_chk["detail"]
+            .as_str()
+            .unwrap()
+            .contains("(embedded, 6/6 skills)"),
+        "unexpected assets detail: {assets_chk}"
+    );
+    assert_eq!(
+        checks
+            .iter()
+            .find(|c| c["name"] == "harness:claude")
+            .unwrap()["status"],
+        "ok"
+    );
+    assert_eq!(
+        checks
+            .iter()
+            .find(|c| c["name"] == "harness:codex")
+            .unwrap()["status"],
+        "warn"
+    );
+
+    let imb = Command::new(gp_bin)
+        .args([
+            "imbue",
+            "--harness",
+            "claude",
+            "--tube",
+            "core",
+            "--role",
+            "oracle",
+            "--task",
+            "check",
+            "--print-argv",
+        ])
+        .env_remove("GP_HOME")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg)
+        .env("GP_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    assert!(
+        imb.status.success(),
+        "cold imbue failed: {}",
+        String::from_utf8_lossy(&imb.stderr)
+    );
+    let ij: serde_json::Value = serde_json::from_slice(&imb.stdout).unwrap();
+    let bundle = fs::read_to_string(ij["bundle_path"].as_str().unwrap()).unwrap();
+    let ref_path = xdg
+        .canonicalize()
+        .unwrap()
+        .join("ghost-pipes/assets")
+        .join(gp::embedded_assets_stamp())
+        .join("skills/proptest-praxis/references/rust.md");
+    assert!(ref_path.is_file(), "materialized ref missing: {ref_path:?}");
+    assert!(bundle.contains(&ref_path.display().to_string()));
 }
 
 #[test]
