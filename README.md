@@ -2,9 +2,13 @@
 
 Ghost Pipes is a single-binary Rust CLI and vendor-agnostic workflow shelf that compiles task-scoped agent instructions for `claude`, `codex`, `omp`, and `agy` with zero ambient skill leakage. It tracks feature lanes (in-place or in isolated git worktrees) and seals completed work behind a deterministic diff-hygiene and post-gate Exit Lock.
 
+![Ghost Pipes architecture sheet](docs/sheets/ghost-pipes.png)
+
 ## Install (1 command)
 
 ```sh
+cargo install --git https://github.com/jaidenamari/ghost-pipes gp && gp doctor
+# Or from a local checkout:
 cargo install --path crates/gp && gp doctor
 ```
 
