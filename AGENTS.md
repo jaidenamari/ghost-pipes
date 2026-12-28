@@ -18,7 +18,7 @@ Vendor-agnostic arcane workflow shelf and deterministic `gp` switchboard & CLI i
 | `baseline/WORKER.md` | Universal worker laws imbued on every task (`<= 28` lines) |
 | `skills/<name>/SKILL.md` | Composable workflow skills + `references/*.md` |
 | `templates/AGENTS.md` | Starter repo contract (`@AGENTS.md` convention) |
-| `crates/gp` | Single-binary `gp` CLI (`skill`, `workflows`, `imbue`, `open`, `stage`, `board`, `close`, `trash`, `hygiene`, `doctor`) |
+| `crates/gp` | Single-binary `gp` CLI (`skill`, `workflows`, `imbue`, `open`, `stage`, `board`, `close`, `surface`, `trash`, `hygiene`, `doctor`) |
 | `UPSTREAM.md` | Pinned upstream provenance and MIT attribution |
 
 ## Laws

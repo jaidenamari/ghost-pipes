@@ -12,8 +12,9 @@ use crate::workflows::{
     ratchet_tube, resolve_tube_workflows,
 };
 use crate::{
-    RepoIdentity, atomic_write, checkout_root, diff_changed_paths, git, git_ok, git_status_z,
-    gp_state_dir, has_ext, repo_identity, utc_now_iso, write_json, write_working_tree,
+    RepoIdentity, atomic_write, checkout_root, diff_changed_paths, git, git_bytes, git_ok,
+    git_status_z, git_stdin, gp_state_dir, has_ext, repo_identity, utc_now_iso, verify_commit,
+    write_json, write_working_tree,
 };
 
 /// Largest diff a surgical lane may release without human review.
@@ -47,6 +48,9 @@ pub struct OpenArgs {
     pub repo: PathBuf,
     #[arg(long)]
     pub branch: Option<String>,
+    /// Commit the lane is measured against and a new branch starts at [default: HEAD]
+    #[arg(long, value_name = "REF")]
+    pub base: Option<String>,
     #[command(flatten)]
     pub wf: WorkflowOpts,
     #[arg(long, value_enum)]
@@ -88,6 +92,24 @@ pub struct CloseArgs {
     pub remove_worktree: bool,
     #[arg(long)]
     pub discard_worktree: bool,
+    #[arg(long)]
+    pub force: bool,
+    /// After closing, surface the branch into the primary working tree for review
+    #[arg(long)]
+    pub surface: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SurfaceArgs {
+    pub lane: String,
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// Move the lane worktree to the trash instead of leaving it detached
+    #[arg(long)]
+    pub remove_worktree: bool,
+    /// Surface a lane that is open, failed its gate, or moved past its receipt
     #[arg(long)]
     pub force: bool,
     #[arg(long)]
@@ -133,6 +155,30 @@ pub struct LaneRecord {
     pub closed_at: Option<String>,
     #[serde(default)]
     pub transitions: Vec<StageStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_to: Option<String>,
+    #[serde(flatten)]
+    pub surfaced: Option<Surfaced>,
+}
+
+/// Where the verified commit stays reachable once its branch is reset to `base_sha`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Surfaced {
+    pub verified_ref: String,
+    pub verified_sha: String,
+    pub surfaced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SurfaceReceipt {
+    #[serde(flatten)]
+    pub meta: LaneMeta,
+    pub repo_root: String,
+    pub files_changed: usize,
+    #[serde(flatten)]
+    pub surfaced: Surfaced,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +242,9 @@ pub struct CloseReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_to: Option<String>,
     pub closed_at: String,
+    /// Reported to the caller only; `lane.json` is the durable surface record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SurfaceReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -383,8 +432,25 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
         opts.wf.exact,
     )?;
 
+    let base = match opts.base.as_deref() {
+        Some(r) => {
+            Some(verify_commit(&opts.repo, r).map_err(|e| format!("invalid --base '{r}': {e}"))?)
+        }
+        None => None,
+    };
+    // A base the lane does not contain would diff as reverting whatever that base added.
+    let require_contains_base = |dir: &Path, tip: &str| match &base {
+        Some(b) if !git_ok(dir, &["merge-base", "--is-ancestor", b, tip]) => Err(format!(
+            "--base {} is not an ancestor of {tip} in {}; pass their merge-base or rebase first",
+            short_sha(b),
+            dir.display()
+        )),
+        _ => Ok(()),
+    };
+
     let (wt, branch) = if opts.in_place {
         let top = checkout_root(&opts.repo)?;
+        require_contains_base(&top, "HEAD")?;
         let cur = git(&top, &["rev-parse", "--abbrev-ref", "HEAD"])?
             .trim()
             .into();
@@ -399,21 +465,22 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
             if repo_identity(&wt)?.common_git_dir != ident.common_git_dir {
                 return Err(format!("worktree {} belongs to another repo", wt.display()));
             }
+            require_contains_base(&wt, "HEAD")?;
         } else {
             let wt_s = wt.display().to_string();
+            let br_ref = format!("refs/heads/{br}");
             let exists = git_ok(
                 &ident.common_git_dir,
-                &[
-                    "show-ref",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{br}"),
-                ],
+                &["show-ref", "--verify", "--quiet", &br_ref],
             );
             if exists {
+                require_contains_base(&ident.common_git_dir, &br_ref)?;
                 git(&ident.common_git_dir, &["worktree", "add", &wt_s, &br])?;
             } else {
-                let start = git(&opts.repo, &["rev-parse", "HEAD"])?.trim().to_string();
+                let start = match &base {
+                    Some(b) => b.clone(),
+                    None => verify_commit(&opts.repo, "HEAD")?,
+                };
                 git(
                     &ident.common_git_dir,
                     &["worktree", "add", "-b", &br, &wt_s, &start],
@@ -428,23 +495,26 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
         .filter(|p| p.status == "open");
     if let Some(ref p) = prev
         && !opts.force
-        && (p.meta.tube != resolved.0 || Path::new(&p.worktree) != wt.as_path())
+        && (p.meta.tube != resolved.0
+            || Path::new(&p.worktree) != wt.as_path()
+            || base.as_ref().is_some_and(|b| *b != p.meta.base_sha))
     {
         return Err(format!(
-            "lane '{}' is already open with tube={} worktree={}; pass --force to replace",
+            "lane '{}' is already open with tube={} base={} worktree={}; pass --force to replace",
             opts.lane,
             p.meta.tube.as_deref().unwrap_or("-"),
+            short_sha(&p.meta.base_sha),
             p.worktree
         ));
     }
 
-    let (base_sha, cur_stage, transitions) = match prev {
-        Some(p) => (p.meta.base_sha, p.meta.stage, p.transitions),
-        None => (
-            git(&wt, &["rev-parse", "HEAD"])?.trim().into(),
-            default_stage(),
-            Vec::new(),
-        ),
+    let (prev_base, cur_stage, transitions) = match prev {
+        Some(p) => (Some(p.meta.base_sha), p.meta.stage, p.transitions),
+        None => (None, default_stage(), Vec::new()),
+    };
+    let base_sha = match base.or(prev_base) {
+        Some(b) => b,
+        None => verify_commit(&wt, "HEAD")?,
     };
     let bpath = ldir.join("BUNDLE.md");
     let argv = if let Some(h) = opts.harness {
@@ -487,6 +557,8 @@ pub fn open_lane(gp_home: &Path, opts: &OpenArgs) -> Result<LaneRecord, String> 
         opened_at: utc_now_iso(),
         closed_at: None,
         transitions,
+        trashed_to: None,
+        surfaced: None,
     };
     write_json(&ldir.join("lane.json"), &rec)?;
     Ok(rec)
@@ -692,6 +764,244 @@ fn trash_worktree(
     Ok(dest)
 }
 
+/// Reasons `wt` cannot move to the trash even when its commits are safe elsewhere.
+fn removal_blockers(common_git_dir: &Path, wt: &Path, ignored: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if is_worktree_locked(common_git_dir, wt) {
+        out.push(format!("worktree {} is locked", wt.display()));
+    }
+    let non_build = blocking_ignored_paths(wt, ignored);
+    if !non_build.is_empty() {
+        out.push(format!(
+            "refusing --remove-worktree; non-build ignored files would be lost: {}",
+            non_build.join(", ")
+        ));
+    }
+    out
+}
+
+fn gate_allows_surface(gate_status: &str) -> bool {
+    matches!(gate_status, "passed" | "skipped")
+}
+
+struct SurfacePlan {
+    repo_root: PathBuf,
+    on_branch: bool,
+    verified_sha: String,
+    /// NUL-terminated paths absent from the base.
+    added: Vec<u8>,
+    files_changed: usize,
+}
+
+/// Checks every surface precondition without changing a worktree or ref.
+fn plan_surface(
+    ident: &RepoIdentity,
+    rec: &LaneRecord,
+    closed_head: Option<&str>,
+    remove_worktree: bool,
+) -> Result<SurfacePlan, String> {
+    let (common, wt) = (ident.common_git_dir.as_path(), Path::new(&rec.worktree));
+    let branch_ref = format!("refs/heads/{}", rec.meta.branch);
+    if remove_worktree && rec.in_place {
+        return Err("in-place lane has no worktree to remove; omit --remove-worktree".into());
+    }
+    let verified_sha = if wt.is_dir() {
+        let st = git_status_z(wt)?;
+        if !st.dirty_non_ignored.is_empty() {
+            return Err(format!(
+                "lane worktree {} is not clean: {}",
+                wt.display(),
+                st.dirty_non_ignored.join(", ")
+            ));
+        }
+        if remove_worktree {
+            let blockers = removal_blockers(common, wt, &st.ignored);
+            if !blockers.is_empty() {
+                return Err(blockers.join("; "));
+            }
+        }
+        verify_commit(wt, "HEAD")?
+    } else {
+        closed_head
+            .ok_or_else(|| format!("no worktree at {} and no close receipt", wt.display()))?
+            .to_string()
+    };
+    let tip = verify_commit(common, &branch_ref)?;
+    if tip != verified_sha {
+        return Err(format!(
+            "branch {} is at {}, not the lane's commit {}",
+            rec.meta.branch,
+            short_sha(&tip),
+            short_sha(&verified_sha)
+        ));
+    }
+
+    let list = git(common, &["worktree", "list", "--porcelain"])?;
+    let holds_branch = |attrs: &str| {
+        attrs
+            .lines()
+            .any(|l| l.strip_prefix("branch ") == Some(&branch_ref))
+    };
+    let mut entries = list
+        .split("\n\n")
+        .filter_map(|b| b.strip_prefix("worktree ")?.split_once('\n'));
+    let (primary, attrs) = entries.next().ok_or("git lists no primary worktree")?;
+    if attrs.lines().any(|l| l == "bare") {
+        return Err(format!(
+            "{primary} is bare; there is no primary working tree to surface into"
+        ));
+    }
+    let releasable = fs::canonicalize(wt).ok().filter(|_| !rec.in_place);
+    if let Some((held, _)) =
+        entries.find(|(p, attrs)| holds_branch(attrs) && fs::canonicalize(p).ok() != releasable)
+    {
+        return Err(format!(
+            "branch {} is checked out at {held}",
+            rec.meta.branch
+        ));
+    }
+    let repo_root = checkout_root(Path::new(primary))?;
+    let root_st = git_status_z(&repo_root)?;
+    if !root_st.dirty_non_ignored.is_empty() {
+        return Err(format!(
+            "primary working tree {} is not clean: {}",
+            repo_root.display(),
+            root_st.dirty_non_ignored.join(", ")
+        ));
+    }
+
+    // `--no-renames` keeps a renamed file's new path in the added set.
+    let changed_since = |from: &str| {
+        let args = ["diff", "--name-status", "--no-renames", "-z"];
+        git_bytes(&repo_root, &[&args[..], &[from, &verified_sha]].concat())
+    };
+    let from_root = changed_since("HEAD")?;
+    let is_ignored_file = |p: &Path| {
+        let rel = p.to_string_lossy();
+        fs::symlink_metadata(repo_root.join(p)).is_ok_and(|m| !m.is_dir())
+            && root_st
+                .ignored
+                .iter()
+                .any(|i| *i == rel || (i.ends_with('/') && rel.starts_with(i.as_str())))
+    };
+    for (_, path) in name_status(&from_root).filter(|(st, _)| *st == b"A") {
+        let path = String::from_utf8_lossy(path);
+        if let Some(hit) = Path::new(&*path).ancestors().find(|a| is_ignored_file(a)) {
+            return Err(format!(
+                "surfacing would overwrite ignored file {}",
+                repo_root.join(hit).display()
+            ));
+        }
+    }
+    let (mut added, mut files_changed) = (Vec::new(), 0);
+    for (st, path) in name_status(&changed_since(&rec.meta.base_sha)?) {
+        files_changed += 1;
+        if st == b"A" {
+            added.extend_from_slice(path);
+            added.push(0);
+        }
+    }
+    Ok(SurfacePlan {
+        repo_root,
+        on_branch: holds_branch(attrs),
+        verified_sha,
+        added,
+        files_changed,
+    })
+}
+
+fn name_status(raw: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut fields = raw.split(|&b| b == 0);
+    std::iter::from_fn(move || Some((fields.next()?, fields.next()?)))
+}
+
+fn apply_surface(
+    state: &Path,
+    ident: &RepoIdentity,
+    rec: &mut LaneRecord,
+    plan: SurfacePlan,
+    remove_worktree: bool,
+) -> Result<SurfaceReceipt, String> {
+    let (common, root) = (ident.common_git_dir.as_path(), plan.repo_root.as_path());
+    let lane = rec.meta.lane.as_str();
+    let lfile = state
+        .join("board")
+        .join(&ident.board_key)
+        .join(lane)
+        .join("lane.json");
+    let verified_ref = format!("refs/gp/verified/{lane}");
+    git(common, &["update-ref", &verified_ref, &plan.verified_sha])?;
+
+    let wt = Path::new(&rec.worktree);
+    if !rec.in_place && wt.is_dir() {
+        if remove_worktree {
+            let dest = trash_worktree(state, &ident.board_key, lane, wt, common)?;
+            rec.trashed_to = Some(dest.display().to_string());
+            write_json(&lfile, rec)?;
+        } else {
+            git(wt, &["checkout", "--detach", &plan.verified_sha])?;
+        }
+    }
+    if !plan.on_branch {
+        let args = ["checkout", "--no-overwrite-ignore", &rec.meta.branch, "--"];
+        git(root, &args)?;
+    }
+    git(root, &["reset", "--mixed", &rec.meta.base_sha])?;
+    if !plan.added.is_empty() {
+        // `-f` because a lane may track files its own ignore rules match.
+        let args = [
+            "--literal-pathspecs",
+            "add",
+            "-N",
+            "-f",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        git_stdin(root, &args, &plan.added)?;
+    }
+
+    let surfaced = Surfaced {
+        verified_ref,
+        verified_sha: plan.verified_sha,
+        surfaced_at: utc_now_iso(),
+    };
+    rec.surfaced = Some(surfaced.clone());
+    write_json(&lfile, rec)?;
+    Ok(SurfaceReceipt {
+        meta: rec.meta.clone(),
+        repo_root: root.display().to_string(),
+        files_changed: plan.files_changed,
+        surfaced,
+        trashed_to: rec.trashed_to.clone(),
+    })
+}
+
+pub fn surface_lane(opts: &SurfaceArgs) -> Result<SurfaceReceipt, String> {
+    validate_ident(&opts.lane, "lane")?;
+    let ident = repo_identity(&opts.repo)?;
+    let state = gp_state_dir()?;
+    let ldir = state.join("board").join(&ident.board_key).join(&opts.lane);
+    let mut rec: LaneRecord = read_json(&ldir.join("lane.json"))?;
+    let receipt = read_json::<CloseReceipt>(&ldir.join("receipt.json")).ok();
+    let gate = receipt.as_ref().map_or("missing", |r| &r.gate_status);
+    if !opts.force && (rec.status != "closed" || !gate_allows_surface(gate)) {
+        return Err(format!(
+            "lane '{}' is {} with gate {gate}; close it with a passing gate or pass --force",
+            opts.lane, rec.status
+        ));
+    }
+    let closed_head = receipt.as_ref().map(|r| r.head_sha.as_str());
+    let plan = plan_surface(&ident, &rec, closed_head, opts.remove_worktree)?;
+    if !opts.force && closed_head != Some(&plan.verified_sha) {
+        return Err(format!(
+            "lane '{}' moved to {} after it closed; re-close it or pass --force",
+            opts.lane,
+            short_sha(&plan.verified_sha)
+        ));
+    }
+    apply_surface(&state, &ident, &mut rec, plan, opts.remove_worktree)
+}
+
 pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     validate_ident(&opts.lane, "lane")?;
     if opts.in_place && opts.remove_worktree {
@@ -769,23 +1079,15 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     }
 
     if opts.remove_worktree && !rec.in_place && !opts.discard_worktree {
-        if is_worktree_locked(&ident.common_git_dir, &wt) {
-            blockers.push(format!(
-                "worktree {} is locked; unlock or pass --discard-worktree",
-                wt.display()
-            ));
-        }
+        blockers.extend(
+            removal_blockers(&ident.common_git_dir, &wt, &post_status.ignored)
+                .into_iter()
+                .map(|b| format!("{b} (pass --discard-worktree to override)")),
+        );
         if is_dirty {
             blockers.push(format!(
                 "refusing --remove-worktree; uncommitted files would be lost: {} (pass --discard-worktree to delete)",
                 post_status.dirty_non_ignored.join(", ")
-            ));
-        }
-        let non_build = blocking_ignored_paths(&wt, &post_status.ignored);
-        if !non_build.is_empty() {
-            blockers.push(format!(
-                "refusing --remove-worktree; non-build ignored files would be lost: {} (pass --discard-worktree to delete)",
-                non_build.join(", ")
             ));
         }
         let has_main = git_ok(
@@ -795,7 +1097,8 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
         let merged = head_sha == rec.meta.base_sha
             || is_merged_into(&ident.common_git_dir, "HEAD", &head_sha)
             || (has_main && is_merged_into(&ident.common_git_dir, "main", &head_sha));
-        if !merged {
+        // A surfaced lane is unmerged by design, and its verified ref keeps the commit.
+        if !merged && !opts.surface {
             blockers.push(format!(
                 "unmerged commit {}; merge or pass --discard-worktree",
                 short_sha(&head_sha)
@@ -803,6 +1106,17 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
         }
     }
 
+    let mut plan = None;
+    if opts.surface && blockers.is_empty() {
+        if gate_allows_surface(&gate_status) {
+            match plan_surface(&ident, &rec, Some(&head_sha), false) {
+                Ok(p) => plan = Some(p),
+                Err(e) => blockers.push(e),
+            }
+        } else {
+            blockers.push(format!("--surface refuses a {gate_status} gate"));
+        }
+    }
     if !blockers.is_empty() {
         return Err(format!("exit lock refused close ({})", blockers.join("; ")));
     }
@@ -850,7 +1164,7 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     };
 
     let closed_at = utc_now_iso();
-    let receipt = CloseReceipt {
+    let mut receipt = CloseReceipt {
         meta: rec.meta.clone(),
         head_sha,
         tree_sha,
@@ -865,13 +1179,24 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
             effective_tube: effective_tube.into(),
             release_valve,
         }),
-        trashed_to,
+        trashed_to: trashed_to.clone(),
         closed_at: closed_at.clone(),
+        surface: None,
     };
     write_json(&ldir.join("receipt.json"), &receipt)?;
     rec.status = "closed".into();
     rec.closed_at = Some(closed_at);
+    rec.trashed_to = trashed_to;
     write_json(&lfile, &rec)?;
+    if let Some(plan) = plan {
+        let surface = apply_surface(&state, &ident, &mut rec, plan, false).map_err(|e| {
+            format!(
+                "lane '{}' closed, but surfacing stopped: {e}; fix it and run `gp surface {0}`",
+                opts.lane
+            )
+        })?;
+        receipt.surface = Some(surface);
+    }
     Ok(receipt)
 }
 

@@ -40,6 +40,21 @@ gp board --all
 gp close fix-parser --gate "cargo test" --remove-worktree
 ```
 
+### Stacked lanes and one-window review
+
+`--base <ref>` starts a new lane branch at a parent branch or commit instead of `HEAD`. Hygiene, diff counts, and the release valve then cover only the lane's own commits. The base must be an ancestor of the lane.
+
+`gp surface`, or `gp close --surface`, brings a closed lane into the primary working tree for review in an IDE commit window:
+
+```sh
+gp open parser-errors --base gp/fix-parser --tube surgical
+gp close parser-errors --gate "cargo test" --surface --remove-worktree
+```
+
+The primary working tree is now on `gp/parser-errors` at the base commit. Every modified, added, and deleted file is an unstaged change. The verified commit and its message stay at `refs/gp/verified/parser-errors`; to restore the branch to it, run `git reset --hard refs/gp/verified/parser-errors`, which discards any review edits.
+
+Surfacing refuses to start if the primary or lane working tree has uncommitted or untracked files, if it would overwrite an ignored file, or if the branch has moved. Open lanes and failed gates need `gp surface --force`.
+
 > **Tip for worktrees with `.env` files:** copy or symlink your local `.env` into the new worktree (`~/.gp/worktrees/<repo>/<lane>`); `gp close --remove-worktree` refuses to remove a worktree that still contains `.env`, `.key`, `.pem`, `.db`, or other non-cache gitignored files.
 
 ## Six Control Tubes & Roles

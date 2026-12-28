@@ -767,6 +767,219 @@ fn release_valve_ratchets_on_diff_and_fails_closed() {
     }
 }
 
+fn gp(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let o = Command::new(env!("CARGO_BIN_EXE_gp"))
+        .current_dir(repo)
+        .args(args)
+        .env("GP_STATE_DIR", repo.with_file_name("state"))
+        .output()
+        .unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    if o.status.success() {
+        Ok(text(&o.stdout))
+    } else {
+        Err(text(&o.stderr))
+    }
+}
+
+fn gp_json(repo: &Path, args: &[&str]) -> serde_json::Value {
+    let out = gp(repo, &[args, &["--json"]].concat()).unwrap();
+    serde_json::from_str(&out).unwrap()
+}
+
+fn commit_file(dir: &Path, path: &str, body: &str) -> String {
+    let p = dir.join(path);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, body).unwrap();
+    git_ok(dir, &["add", "-A", "-f"]);
+    git_ok(dir, &["commit", "-qm", path]);
+    git_out(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn stacked_base_excludes_parent_commits_from_every_measurement() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("app");
+    init_repo(&repo, "pub fn a() {}\n");
+    git_ok(&repo, &["checkout", "-qb", "parent"]);
+    // Counted against the child, this commit would both fail hygiene and raise the tube to core.
+    let bare = concat!("// TO", "DO: parent debt\n");
+    let parent = commit_file(&repo, "src/auth/token.rs", bare);
+    git_ok(&repo, &["checkout", "-q", "main"]);
+
+    let err = gp(&repo, &["open", "child", "--base", "nope"]).unwrap_err();
+    assert!(err.contains("invalid --base 'nope'"), "{err}");
+    let open = &["open", "child", "--tube", "surgical", "--base", "parent"];
+    let lane = gp_json(&repo, open);
+    let wt = PathBuf::from(lane["worktree"].as_str().unwrap());
+    assert_eq!(lane["base_sha"], *parent);
+    assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), parent);
+    commit_file(&wt, "src/util.rs", "pub fn u() {}\n");
+
+    let hygiene = gp_json(&wt, &["hygiene", "--base", &parent]);
+    let board = gp_json(&repo, &["board"]);
+    let receipt = gp_json(&repo, &["close", "child", "--gate", "true"]);
+    for v in [&hygiene, &board[0], &receipt] {
+        assert_eq!(v["files_changed"], 1);
+        assert_eq!(v["src_added"], 1);
+    }
+    assert_eq!(receipt["effective_tube"], "surgical");
+    assert_eq!(receipt["release_valve"], "auto-pr");
+
+    // An open lane never drops a conflicting `--base`; a base the branch lacks creates nothing.
+    gp(&repo, &["open", "moved", "--base", "parent"]).unwrap();
+    let rebase = ["open", "moved", "--base", "main"];
+    let err = gp(&repo, &rebase).unwrap_err();
+    assert!(err.contains("already open"), "{err}");
+    let forced = gp_json(&repo, &[&rebase[..], &["--force"]].concat());
+    assert_eq!(forced["base_sha"], *git_out(&repo, &["rev-parse", "main"]));
+    git_ok(&repo, &["branch", "behind", "main"]);
+    let open = &["open", "late", "--branch", "behind", "--base", "parent"];
+    let err = gp(&repo, open).unwrap_err();
+    assert!(err.contains("not an ancestor"), "{err}");
+    assert!(!wt.with_file_name("late").exists());
+}
+
+#[test]
+fn surface_shows_verified_lane_as_one_unstaged_review() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let modes: [(&str, &[&str]); 3] = [
+        ("detached", &["--surface"]),
+        ("trashed", &["--surface", "--remove-worktree"]),
+        ("inplace", &["--surface", "--in-place"]),
+    ];
+    for (lane, flags) in modes {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("app");
+        init_repo(&repo, "pub fn a() {}\n");
+        fs::write(repo.join(".gitignore"), "*.gen\n").unwrap();
+        fs::write(repo.join("gone.txt"), "gone\n").unwrap();
+        let base = commit_file(&repo, "old.txt", &"same\n".repeat(20));
+        let in_place = lane == "inplace";
+        let branch = format!("gp/{lane}");
+        if in_place {
+            git_ok(&repo, &["checkout", "-qb", &branch]);
+        }
+        let open: &[&str] = if in_place { &["--in-place"] } else { &[] };
+        let opened = gp_json(&repo, &[&["open", lane], open].concat());
+        let wt = PathBuf::from(opened["worktree"].as_str().unwrap());
+
+        // A rename, a tracked-but-ignored file, and a pathspec-magic name each defeat a naive `add -N`.
+        fs::write(wt.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+        fs::write(wt.join("run.sh"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(wt.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(wt.join(":(glob)[x]"), "odd\n").unwrap();
+        fs::write(wt.join("forced.gen"), "kept\n").unwrap();
+        git_ok(&wt, &["rm", "-q", "gone.txt"]);
+        git_ok(&wt, &["mv", "old.txt", "new.txt"]);
+        let verified = commit_file(&wt, "src/new.rs", "pub fn n() {}\n");
+
+        let close = [&["close", lane, "--gate", "true"], flags].concat();
+        let receipt = gp_json(&repo, &close);
+        assert_eq!(receipt["surface"]["files_changed"], 8, "{lane}");
+
+        let pin = format!("refs/gp/verified/{lane}");
+        assert_eq!(git_out(&repo, &["branch", "--show-current"]), branch);
+        assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git_out(&repo, &["rev-parse", &pin]), verified);
+        assert_eq!(git_out(&repo, &["diff", "--cached", "--name-only"]), "");
+        let review = git_out(&repo, &["diff", "--no-renames", "--name-status"]);
+        assert_eq!(
+            review.split_whitespace().collect::<Vec<_>>().join(" "),
+            "A :(glob)[x] A forced.gen D gone.txt A new.txt D old.txt A run.sh M src/lib.rs A src/new.rs",
+            "{lane}"
+        );
+        let summary = git_out(&repo, &["diff", "--summary"]);
+        assert!(summary.contains("create mode 100755 run.sh"), "{summary}");
+
+        assert_eq!(wt.exists(), lane != "trashed");
+        if lane == "detached" {
+            assert_eq!(git_out(&wt, &["rev-parse", "HEAD"]), verified);
+        }
+        let board = fs::read_dir(repo.with_file_name("state").join("board"));
+        let ldir = board.unwrap().next().unwrap().unwrap().path().join(lane);
+        let rec: serde_json::Value =
+            serde_json::from_slice(&fs::read(ldir.join("lane.json")).unwrap()).unwrap();
+        assert_eq!(rec["verified_ref"], *pin);
+        assert_eq!(rec["verified_sha"], *verified);
+        assert_eq!(rec["trashed_to"], receipt["trashed_to"]);
+
+        // Committing the review reproduces the verified tree; surfacing again must not discard that commit.
+        git_ok(&repo, &["commit", "-qam", "reviewed"]);
+        git_ok(&repo, &["diff", "--quiet", &pin, "HEAD"]);
+        if !in_place {
+            let err = gp(&repo, &["surface", lane, "--force"]).unwrap_err();
+            assert!(err.contains("not the lane's commit"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn surface_refusals_leave_both_worktrees_and_refs_untouched() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("app");
+    init_repo(&repo, "pub fn a() {}\n");
+    commit_file(&repo, ".gitignore", "*.env\n");
+    let opened = gp_json(&repo, &["open", "lane"]);
+    let wt = PathBuf::from(opened["worktree"].as_str().unwrap());
+    commit_file(&wt, "prod.env", "LANE=1\n");
+
+    let snapshot = || {
+        [&repo, &wt].map(|d| {
+            let refs = git_out(d, &["for-each-ref"]);
+            let head = git_out(d, &["rev-parse", "--abbrev-ref", "HEAD"]);
+            (refs, head, git_out(d, &["status", "--porcelain", "-uall"]))
+        })
+    };
+    let refuses = |args: &[&str], why: &str| {
+        let before = snapshot();
+        let err = gp(&repo, args).unwrap_err();
+        assert!(err.contains(why), "{args:?}: {err}");
+        assert_eq!(snapshot(), before, "{args:?}");
+    };
+    let (surface, forced) = (["surface", "lane"], ["surface", "lane", "--force"]);
+    let close_surface = ["close", "lane", "--gate", "true", "--surface"];
+    let remove = [&forced[..], &["--remove-worktree"]].concat();
+
+    refuses(&surface, "lane 'lane' is open");
+    for path in ["stray.txt", "src/lib.rs"] {
+        fs::write(repo.join(path), "human\n").unwrap();
+        refuses(&close_surface, "primary working tree");
+        refuses(&forced, "primary working tree");
+        assert_eq!(fs::read_to_string(repo.join(path)).unwrap(), "human\n");
+        git_ok(&repo, &["stash", "-qu"]);
+        git_ok(&repo, &["stash", "drop", "-q"]);
+    }
+    // Git status calls this tree clean, yet a plain checkout would replace the ignored file.
+    fs::write(repo.join("prod.env"), "HUMAN=1\n").unwrap();
+    refuses(&close_surface, "overwrite ignored file");
+    let kept = fs::read_to_string(repo.join("prod.env")).unwrap();
+    assert_eq!(kept, "HUMAN=1\n");
+    fs::remove_file(repo.join("prod.env")).unwrap();
+
+    let red = ["close", "lane", "--gate", "false", "--force"];
+    refuses(
+        &[&red[..], &["--surface"]].concat(),
+        "refuses a failed gate",
+    );
+    assert_eq!(gp_json(&repo, &["board"])[0]["status"], "open");
+    gp(&repo, &red).unwrap();
+    refuses(&surface, "gate failed");
+
+    gp(&repo, &["close", "lane", "--force"]).unwrap();
+    fs::write(wt.join("late.txt"), "late\n").unwrap();
+    refuses(&forced, "lane worktree");
+    commit_file(&wt, "late.txt", "late\n");
+    refuses(&surface, "after it closed");
+    fs::write(wt.join("local.env"), "K=1\n").unwrap();
+    refuses(&remove, "local.env");
+    fs::remove_file(wt.join("local.env")).unwrap();
+
+    gp(&repo, &remove).unwrap();
+    assert!(!wt.exists());
+}
+
 #[test]
 fn embedded_assets_cold_start_and_doctor_contract() {
     use std::os::unix::fs::PermissionsExt;

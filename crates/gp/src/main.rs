@@ -6,8 +6,8 @@ use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use gp::board::{
-    CloseArgs, OpenArgs, StageArgs, close_lane, empty_trash, list_board, list_trash, open_lane,
-    short_sha, stage_lane,
+    CloseArgs, OpenArgs, StageArgs, SurfaceArgs, SurfaceReceipt, close_lane, empty_trash,
+    list_board, list_trash, open_lane, short_sha, stage_lane, surface_lane,
 };
 use gp::hygiene::run_hygiene;
 use gp::workflows::{
@@ -42,17 +42,22 @@ const SKILL_GUIDE: &str = "\
 - `gp imbue --harness <omp|agy|claude|codex> [--tube <t>] [--role <author|oracle|builder|critic>]`
   `         [--workflow <csv>] [--for <path>...] [--cwd <dir>] [--model <m>] [--effort <e>]`
   `         [--task <text>] [--bundle-out <path>] [--exact] [--print-argv] [--json]`
-- `gp open <lane> [--repo <dir>] [--branch <name>] [--tube <t>] [--role <r>] [--workflow <csv>]`
+- `gp open <lane> [--repo <dir>] [--branch <name>] [--base <ref>] [--tube <t>] [--role <r>] [--workflow <csv>]`
   `        [--for <path>...] [--harness <h>] [--goal <text>] [--in-place] [--force] [--exact] [--json]`
+  `--base` (default `HEAD`) starts a new branch at `<ref>` and measures hygiene, diff mass, and the release valve from it, so a stacked lane excludes its parent's commits.
 - `gp stage <lane> <stage> [--repo <dir>] [--role <r>] [--note <text>] [--json]`
 - `gp board [--repo <dir>] [--all] [--json]`
-- `gp close <lane> [--repo <dir>] [--gate <cmd>] [--in-place] [--remove-worktree] [--discard-worktree] [--force] [--json]`
+- `gp close <lane> [--repo <dir>] [--gate <cmd>] [--in-place] [--remove-worktree] [--discard-worktree] [--surface] [--force] [--json]`
   Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`) after verifying post-gate tree cleanliness.
   Refuses uncommitted/skip-worktree/gate-mutated edits, unhealthy diffs, failed gates, read-only code edits, or re-closing (`--force` overrides).
   `--remove-worktree` moves worktree into `~/.gp/trash/` (never rm -rf); refuses dirty, non-cache ignored files (listing exact paths), locked, or unmerged worktrees (`--discard-worktree` overrides).
   Stamps `effective_tube` (declared tube raised to what the diff touches, never lowered) + `release_valve`; `gp board --all` shows both while `HEAD` matches the receipt:
   `auto-pr` (gate passed, surgical, <= 8 files, <= 250 lines, no binary files) | `human-review` (gate passed, anything larger or riskier) | `read-only` (clean design/discovery) | `hold` (dirty, unhealthy, or no passing gate).
   Workers never push or open PRs; the orchestrator does, for the exact `base_sha..head_sha` judged, and `auto-pr` still needs an independent critic pass first.
+- `gp surface <lane> [--repo <dir>] [--remove-worktree] [--force] [--json]` (or `gp close --surface` to verify, close, and surface at once)
+  Checks the lane branch out in the primary working tree, reset to `base_sha`, so every change shows as one uncommitted review list; nothing is staged and new files are intent-to-add.
+  The verified commit stays at `refs/gp/verified/<lane>`. The lane worktree is left detached, or trashed with `--remove-worktree`.
+  Refuses a dirty primary or lane tree and a diverged branch, always; refuses open lanes, failed gates, and commits made after close unless `--force`.
 - `gp trash [list|empty] [--json]`
 - `gp hygiene [--repo <dir>] [--base <rev>] [--strict-mass] [--json]`
   Checks valid `--base`, `CLAUDE.md == @AGENTS.md` (when not gitignored), bare TODO/FIXME (immune to user diff config & pure renames), scratch files, and `test:src` diff mass.
@@ -123,6 +128,7 @@ enum Commands {
         json: bool,
     },
     Close(CloseArgs),
+    Surface(SurfaceArgs),
     Trash {
         #[arg(value_enum, default_value_t = TrashAction::List)]
         action: TrashAction,
@@ -171,6 +177,18 @@ fn out_json<T: Serialize>(v: &T) -> Result<(), String> {
         serde_json::to_string_pretty(v).map_err(|e| format!("json: {e}"))?
     );
     Ok(())
+}
+
+fn print_surface(r: &SurfaceReceipt) {
+    println!(
+        "surfaced {}  branch={}  base={}  verified={}  ref={}  files={}",
+        r.meta.lane,
+        r.meta.branch,
+        short_sha(&r.meta.base_sha),
+        short_sha(&r.surfaced.verified_sha),
+        r.surfaced.verified_ref,
+        r.files_changed
+    );
 }
 
 fn run(cmd: Commands) -> Result<ExitCode, String> {
@@ -404,6 +422,18 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                     if r.hygiene_ok { "ok" } else { "fail" },
                     r.gate_status
                 );
+                if let Some(s) = &r.surface {
+                    print_surface(s);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Surface(a) => {
+            let r = surface_lane(&a)?;
+            if a.json {
+                out_json(&r)?;
+            } else {
+                print_surface(&r);
             }
             Ok(ExitCode::SUCCESS)
         }

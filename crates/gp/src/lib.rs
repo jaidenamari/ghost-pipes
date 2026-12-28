@@ -2,8 +2,9 @@ pub mod board;
 pub mod hygiene;
 pub mod workflows;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
@@ -465,6 +466,30 @@ pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let bytes = git_bytes(dir, args)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("git {}: {e}", args.join(" "));
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(fail)?;
+    // An early git exit breaks the pipe, so its own stderr outranks the write error.
+    let wrote = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut p| p.write_all(input));
+    let out = child.wait_with_output().map_err(fail)?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git {} failed: {}", args.join(" "), err.trim()));
+    }
+    wrote.map_err(fail)
 }
 
 #[must_use]
