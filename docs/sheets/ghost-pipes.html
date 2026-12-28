@@ -2,12 +2,12 @@
 <!--
   Sheet 01: Ghost Pipes v2 Architecture
   Sources read:
-    - crates/gp/src/workflows.rs (6 tubes 00..05, Role, CATALOG, path_floors, prepare_imbue, exec_in_place)
-    - crates/gp/src/board.rs (open_lane, stage_lane, list_board, close_lane Exit Lock, is_doc_path)
+    - crates/gp/src/workflows.rs (6 tubes 00..05, Role, CATALOG, path_floors, ratchet_tube, prepare_imbue, exec_in_place)
+    - crates/gp/src/board.rs (open_lane, stage_lane, list_board, close_lane Exit Lock, ReleaseValve, is_doc_path)
     - crates/gp/src/hygiene.rs (run_hygiene, scan_unified_diff, NARRATION, DiffMass)
     - baseline/WORKER.md, skills/*/SKILL.md, UPSTREAM.md (inanna-malick/agent-skills@e148f75)
     - archive/v0-sbpl-cage:docs/sheets/SPEC.md & sheet.css (house palette, 3-ink grammar, Rule 6)
-  Read: 2026-12-26
+  Read: 2026-12-28
 -->
 <html lang="en">
 <head>
@@ -337,13 +337,13 @@
         <div class="tab"><b>shelf</b><span>~/.local/share/ghost-pipes</span></div>
         <div class="box-head">
           <span class="serif">Arcane Workflow Shelf</span>
-          <span class="meta">1 baseline + 6 skills</span>
+          <span class="meta">1 baseline + 8 skills</span>
         </div>
         <div class="bays cols-3">
           <div class="bay">
-            <div class="k"><span>BASE</span><span>15L</span></div>
+            <div class="k"><span>BASE</span><span>19L</span></div>
             <div class="cmd">WORKER.md</div>
-            <div class="p">3 universal laws</div>
+            <div class="p">4 universal laws</div>
           </div>
           <div class="bay">
             <div class="k"><span>UPSTREAM</span><span>e148f75</span></div>
@@ -369,6 +369,11 @@
             <div class="k"><span>HOUSE</span><span>BOUNDARY</span></div>
             <div class="cmd">ui-validate / real-boundary</div>
             <div class="p">--mute-audio &amp; PTY</div>
+          </div>
+          <div class="bay" style="grid-column: 1 / -1">
+            <div class="k"><span>HOUSE</span><span>OPT-IN AUDITS</span></div>
+            <div class="cmd">security-audit / perf-audit</div>
+            <div class="p">--workflow only; reproduce or measure, else drop</div>
           </div>
         </div>
       </section>
@@ -520,6 +525,11 @@
             <div class="cmd">--remove-worktree</div>
             <div class="p">moves to ~/.gp/trash/</div>
           </div>
+          <div class="bay" style="grid-column: 1 / -1">
+            <div class="k"><span>RELEASE VALVE</span><span>DIFF RATCHET</span></div>
+            <div class="cmd">effective_tube + release_valve</div>
+            <div class="p">auto-pr / human-review / read-only / hold</div>
+          </div>
         </div>
       </section>
 
@@ -589,7 +599,7 @@
       <ul class="rows">
         <li class="a"><i>L</i><b>lane.json</b><em>tube, role, stage, stamps</em></li>
         <li class="a"><i>B</i><b>BUNDLE.md</b><em>abs ref paths</em></li>
-        <li class="b"><i>R</i><b>receipt.json</b><em>tree_sha + diff mass</em></li>
+        <li class="b"><i>R</i><b>receipt.json</b><em>tree_sha + release_valve</em></li>
         <li><i>W</i><b>worktrees/</b><em>gp/&lt;lane&gt; branch</em></li>
         <li><i>T</i><b>trash/</b><em>gp trash [list|empty]</em></li>
       </ul>
@@ -608,7 +618,7 @@
 
     <footer>
       <span>gp 0.2.0 // upstream e148f75</span>
-      <span>2026-12-26</span>
+      <span>2026-12-28</span>
     </footer>
   </aside>
 </div>

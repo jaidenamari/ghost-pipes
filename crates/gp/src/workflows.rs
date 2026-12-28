@@ -154,6 +154,14 @@ pub const CATALOG: &[(&str, &str)] = &[
         "real-boundary",
         "Real PTY, OS userland, service & window checks",
     ),
+    (
+        "security-audit",
+        "Opt-in: refutation-first trust, SSRF & secret audit",
+    ),
+    (
+        "perf-audit",
+        "Opt-in: per-lane tail latency, pool & DDL audit",
+    ),
 ];
 
 const CORE_KEYWORDS: &[&str] = &[
@@ -342,6 +350,22 @@ pub fn recommended_tube(paths: &[String]) -> &'static str {
         return "ui";
     }
     "surgical"
+}
+
+/// Raises `declared` to the tube the diff demands under `recommended_tube` precedence, never lowers it.
+#[must_use]
+pub fn ratchet_tube(declared: Option<&'static TubeSpec>, paths: &[String]) -> &'static str {
+    // Read-only tubes have no rank, so any diff outranks them.
+    let rank = |name: &str| {
+        ["surgical", "ui", "migration", "core"]
+            .iter()
+            .position(|t| *t == name)
+    };
+    let from_diff = recommended_tube(paths);
+    declared
+        .map(|t| t.name)
+        .filter(|name| rank(name) > rank(from_diff))
+        .unwrap_or(from_diff)
 }
 
 fn expand_tube(spec: &TubeSpec, role: Option<Role>) -> (&'static str, bool) {

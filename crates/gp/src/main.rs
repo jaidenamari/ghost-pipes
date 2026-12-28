@@ -33,6 +33,9 @@ const SKILL_GUIDE: &str = "\
 - UI (`*.html|css|scss|tsx|jsx`, `page|site|theme`) -> `ui-validate`
 - Boundary (`*.service`, `*cloud-init*`, `deploy`, `*Dockerfile*`, `*compose*.y[a]ml`, `pty` token incl. CamelCase) -> `real-boundary`
 
+## Opt-In Audits (never part of a tube or path floor)
+- `--workflow security-audit` | `--workflow perf-audit` (add `--tube discovery` for a read-only audit lane)
+
 ## Commands
 - `gp workflows [--tube <t>] [--role <r>] [--for <path>...] [--diff <rev>] [--exact] [--json]`
 - `gp imbue --harness <omp|agy|claude|codex> [--tube <t>] [--role <author|oracle|builder|critic>]`
@@ -46,11 +49,14 @@ const SKILL_GUIDE: &str = "\
   Exit Lock stamps `tree_sha` + `gate_status` (`passed|failed|skipped|unavailable`) after verifying post-gate tree cleanliness.
   Refuses uncommitted/skip-worktree/gate-mutated edits, unhealthy diffs, failed gates, read-only code edits, or re-closing (`--force` overrides).
   `--remove-worktree` moves worktree into `~/.gp/trash/` (never rm -rf); refuses dirty, non-cache ignored files (listing exact paths), locked, or unmerged worktrees (`--discard-worktree` overrides).
+  Stamps `effective_tube` (declared tube raised to what the diff touches, never lowered) + `release_valve`; `gp board --all` shows both while `HEAD` matches the receipt:
+  `auto-pr` (gate passed, surgical, <= 8 files and <= 250 lines) | `human-review` (gate passed, anything larger or riskier) | `read-only` (clean design/discovery) | `hold` (dirty, unhealthy, or no passing gate).
+  Workers never push or open PRs; the orchestrator does, for the exact `base_sha..head_sha` judged, and `auto-pr` still needs an independent critic pass first.
 - `gp trash [list|empty] [--json]`
 - `gp hygiene [--repo <dir>] [--base <rev>] [--strict-mass] [--json]`
   Checks valid `--base`, `CLAUDE.md == @AGENTS.md` (when not gitignored), bare TODO/FIXME (immune to user diff config & pure renames), scratch files, and `test:src` diff mass.
 - `gp doctor [--json]`
-  Checks `git` version, resolved assets + all 6 skills, state/worktree/trash writability, and detected harnesses on `PATH`.
+  Checks `git` version, resolved assets + every shelf skill, state/worktree/trash writability, and detected harnesses on `PATH`.
 ";
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -314,8 +320,16 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                 println!("no lanes");
             } else {
                 println!(
-                    "{:<14} {:<12} {:<10} {:<10} {:<16} {:<7} {:<16} {:<16} STATUS",
-                    "LANE", "REPO", "TUBE", "STAGE", "BRANCH", "HARNESS", "REV", "SRC/TEST"
+                    "{:<14} {:<12} {:<10} {:<10} {:<16} {:<7} {:<16} {:<16} {:<22} STATUS",
+                    "LANE",
+                    "REPO",
+                    "TUBE",
+                    "STAGE",
+                    "BRANCH",
+                    "HARNESS",
+                    "REV",
+                    "SRC/TEST",
+                    "RELEASE"
                 );
                 for row in rows {
                     let rs = Path::new(&row.meta.repo)
@@ -334,8 +348,12 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                     );
                     let t = row.meta.tube.as_deref().unwrap_or("-");
                     let h = row.meta.harness.map_or("-", Harness::as_str);
+                    let release = row.release.as_ref().map_or_else(
+                        || "-".to_string(),
+                        |r| format!("{}:{}", r.effective_tube, r.release_valve.as_str()),
+                    );
                     println!(
-                        "{:<14} {:<12} {:<10} {:<10} {:<16} {:<7} {:<16} {:<16} {}",
+                        "{:<14} {:<12} {:<10} {:<10} {:<16} {:<7} {:<16} {:<16} {release:<22} {}",
                         row.meta.lane,
                         rs,
                         t,
@@ -365,8 +383,15 @@ fn run(cmd: Commands) -> Result<ExitCode, String> {
                     .trashed_to
                     .as_deref()
                     .map_or_else(String::new, |p| format!("  trashed={p}"));
+                let release = r.release.as_ref().map_or_else(String::new, |x| {
+                    format!(
+                        "  effective_tube={}  release_valve={}",
+                        x.effective_tube,
+                        x.release_valve.as_str()
+                    )
+                });
                 println!(
-                    "closed {}  {rev}  tree={}  files={}  src=+{}/-{}  test=+{}/-{}  hygiene={}  gate={}{trashed}",
+                    "closed {}  {rev}  tree={}  files={}  src=+{}/-{}  test=+{}/-{}  hygiene={}  gate={}{release}{trashed}",
                     r.meta.lane,
                     short_sha(&r.tree_sha),
                     m.files_changed,

@@ -55,6 +55,7 @@ gp close fix-parser --gate "cargo test" --remove-worktree
 
 - **Monotonic path floors (`--for <paths>` / `--diff <rev>`):** `recommended_tube` follows `core > migration > ui > surgical`, adding `ui-validate` for UI files and `real-boundary` for migrations, services, Dockerfiles, and PTY code (bypass with `--exact`).
 - **Disjoint roles on `--tube core`:** pass `--role <author|oracle|builder|critic>` (`spec` aliases `author`) so each worker receives only its lane skills (`author`: `write-plans`, `oracle`: `proptest-praxis`, `builder`: `proptest-praxis, root-and-branch`, `critic`: `mutation-challenger`).
+- **Opt-in audits (`--workflow security-audit`, `--workflow perf-audit`):** refutation-first checklists where every finding carries a reproduction or a measurement. No tube or path floor adds them; name them explicitly, for example `gp open api-audit --tube discovery --workflow security-audit`.
 
 ## Exit Lock & `gp trash` Safety Net
 
@@ -66,6 +67,22 @@ gp close fix-parser --gate "cargo test" --remove-worktree
 gp trash list
 gp trash empty
 ```
+
+### Release valve
+
+Workers commit in their lane and never push. `gp close` tells the orchestrator what may happen next by stamping two fields into `receipt.json`, also shown by `gp close` and `gp board --all`:
+
+- `effective_tube`: the declared tube, raised to whatever the diff touches (`core > migration > ui > surgical`) and never lowered.
+- `release_valve`:
+
+| `release_valve` | When | Orchestrator action |
+| --- | --- | --- |
+| `auto-pr` | Gate passed, `effective_tube` is `surgical`, at most 8 files and 250 changed lines | After an independent critic pass, push and open or update the PR |
+| `human-review` | Gate passed, but the tube is `ui`, `core`, or `migration`, or the diff is over either limit | Open a draft or stacked PR for a person to review |
+| `read-only` | `design` or `discovery` lane that touched only docs; a gate is optional | Nothing to release |
+| `hold` | Dirty or gate-modified tree, failed hygiene, code edits on a read-only tube, or no passing `--gate` | Do not push |
+
+The verdict covers exactly `base_sha..head_sha`. Commits that were on the branch before `gp open` are not judged, so open the PR against `base_sha`'s branch. The board drops the verdict once `HEAD` moves past the receipt.
 
 ## Architecture & Reference
 

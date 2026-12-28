@@ -9,12 +9,16 @@ use serde::{Deserialize, Serialize};
 use crate::hygiene::{DiffMass, compute_numstat, run_hygiene};
 use crate::workflows::{
     Harness, Role, WorkflowOpts, compile_bundle, find_tube, parse_workflow_csv, prepare_imbue,
-    resolve_tube_workflows,
+    ratchet_tube, resolve_tube_workflows,
 };
 use crate::{
     RepoIdentity, atomic_write, checkout_root, diff_changed_paths, git, git_ok, git_status_z,
     gp_state_dir, has_ext, repo_identity, utc_now_iso, write_json, write_working_tree,
 };
+
+/// Largest diff a surgical lane may release without human review.
+const SURGICAL_MAX_FILES: usize = 8;
+const SURGICAL_MAX_LINES: usize = 250;
 
 const REGENERABLE_CACHE_DIRS: &[&str] = &[
     "target",
@@ -132,12 +136,42 @@ pub struct LaneRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Release {
+    pub effective_tube: String,
+    pub release_valve: ReleaseValve,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseValve {
+    ReadOnly,
+    Hold,
+    AutoPr,
+    HumanReview,
+}
+
+impl ReleaseValve {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Hold => "hold",
+            Self::AutoPr => "auto-pr",
+            Self::HumanReview => "human-review",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardRow {
     #[serde(flatten)]
     pub meta: LaneMeta,
     pub head_sha: String,
     #[serde(flatten)]
     pub mass: DiffMass,
+    /// Absent unless the lane is closed and `HEAD` still matches its receipt.
+    #[serde(flatten)]
+    pub release: Option<Release>,
     pub status: String,
 }
 
@@ -151,6 +185,9 @@ pub struct CloseReceipt {
     pub dirty: bool,
     #[serde(flatten)]
     pub mass: DiffMass,
+    /// Absent only in receipts written without a verdict.
+    #[serde(flatten)]
+    pub release: Option<Release>,
     pub hygiene_ok: bool,
     pub hygiene_findings: Vec<String>,
     pub gate_cmd: Option<String>,
@@ -513,19 +550,24 @@ pub fn list_board(repo_filter: Option<&Path>, all: bool) -> Result<Vec<BoardRow>
                 continue;
             }
             let wt = Path::new(&rec.worktree);
+            let receipt = read_json::<CloseReceipt>(&ldir.join("receipt.json")).ok();
             let (head_sha, mass) = if wt.is_dir() {
                 let h = git(wt, &["rev-parse", "HEAD"])
                     .map_or_else(|_| rec.meta.base_sha.clone(), |s| s.trim().into());
                 (h, compute_numstat(wt, Some(&rec.meta.base_sha)))
-            } else if let Ok(r) = read_json::<CloseReceipt>(&ldir.join("receipt.json")) {
-                (r.head_sha, r.mass)
+            } else if let Some(r) = &receipt {
+                (r.head_sha.clone(), r.mass.clone())
             } else {
                 (rec.meta.base_sha.clone(), DiffMass::default())
             };
+            let release = receipt
+                .filter(|r| rec.status == "closed" && r.head_sha == head_sha)
+                .and_then(|r| r.release);
             rows.push(BoardRow {
                 meta: rec.meta,
                 head_sha,
                 mass,
+                release,
                 status: rec.status,
             });
         }
@@ -693,6 +735,15 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
     let gate_mutated = opts.gate.is_some()
         && (post_tree != pre_tree || post_status.dirty_non_ignored != pre_status.dirty_non_ignored);
 
+    let declared = rec.meta.tube.as_deref().and_then(find_tube);
+    let read_only = declared.is_some_and(|t| t.read_only_code);
+    let touched = diff_changed_paths(&wt, &rec.meta.base_sha)?;
+    let non_doc: Vec<_> = touched
+        .iter()
+        .map(String::as_str)
+        .filter(|p| read_only && !is_doc_path(p))
+        .collect();
+
     let mut blockers = Vec::new();
     if !opts.force {
         if gate_mutated {
@@ -709,21 +760,11 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
         if opts.gate.is_some() && gate_status != "passed" {
             blockers.push(format!("gate {gate_status}"));
         }
-        if rec
-            .meta
-            .tube
-            .as_deref()
-            .and_then(find_tube)
-            .is_some_and(|t| t.read_only_code)
-        {
-            let touched = diff_changed_paths(&wt, &rec.meta.base_sha)?;
-            let bad: Vec<_> = touched.into_iter().filter(|p| !is_doc_path(p)).collect();
-            if !bad.is_empty() {
-                blockers.push(format!(
-                    "read-only tube touched non-doc files: {}",
-                    bad.join(", ")
-                ));
-            }
+        if !non_doc.is_empty() {
+            blockers.push(format!(
+                "read-only tube touched non-doc files: {}",
+                non_doc.join(", ")
+            ));
         }
     }
 
@@ -766,6 +807,28 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
         return Err(format!("exit lock refused close ({})", blockers.join("; ")));
     }
 
+    let effective_tube = match declared {
+        Some(t) if read_only && non_doc.is_empty() => t.name,
+        _ => ratchet_tube(declared, &touched),
+    };
+    // Hygiene and mass describe the pre-gate tree, so a gate that moved it voids them even under --force.
+    let release_valve = if is_dirty || gate_mutated || !hyg.ok || !non_doc.is_empty() {
+        ReleaseValve::Hold
+    } else {
+        match gate_status.as_str() {
+            "passed" | "skipped" if read_only => ReleaseValve::ReadOnly,
+            "passed"
+                if effective_tube == "surgical"
+                    && hyg.mass.files_changed <= SURGICAL_MAX_FILES
+                    && hyg.mass.lines_changed() <= SURGICAL_MAX_LINES =>
+            {
+                ReleaseValve::AutoPr
+            }
+            "passed" => ReleaseValve::HumanReview,
+            _ => ReleaseValve::Hold,
+        }
+    };
+
     let tree_sha = if is_dirty {
         write_working_tree(&wt)?
     } else {
@@ -797,6 +860,10 @@ pub fn close_lane(opts: &CloseArgs) -> Result<CloseReceipt, String> {
         gate_cmd: opts.gate.clone(),
         gate_status,
         gate_exit,
+        release: Some(Release {
+            effective_tube: effective_tube.into(),
+            release_valve,
+        }),
         trashed_to,
         closed_at: closed_at.clone(),
     };

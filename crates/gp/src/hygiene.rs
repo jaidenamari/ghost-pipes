@@ -16,6 +16,13 @@ pub struct DiffMass {
     pub test_deleted: usize,
 }
 
+impl DiffMass {
+    #[must_use]
+    pub const fn lines_changed(&self) -> usize {
+        self.src_added + self.src_deleted + self.test_added + self.test_deleted
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HygieneReport {
     pub repo: String,

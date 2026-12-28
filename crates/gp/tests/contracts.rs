@@ -7,7 +7,7 @@ use std::process::Command;
 
 use gp::hygiene::{is_test_path, run_hygiene, scan_unified_diff};
 use gp::workflows::{
-    Harness, Role, WorkflowOpts, compile_bundle, prepare_imbue, recommended_tube,
+    CATALOG, Harness, Role, TUBES, WorkflowOpts, compile_bundle, prepare_imbue, recommended_tube,
     resolve_tube_workflows, resolve_workflows,
 };
 use gp::{EMBEDDED_ASSETS, resolve_gp_home};
@@ -643,6 +643,99 @@ fn switchboard_worktree_hygiene_exit_lock_trash_and_bare_layout() {
 }
 
 #[test]
+fn release_valve_ratchets_on_diff_and_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, state) = (tmp.path().join("app"), tmp.path().join("state"));
+    init_repo(&repo, "pub fn a() {}\n");
+    let run_gp = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_gp"))
+            .current_dir(&repo)
+            .args(args)
+            .env("GP_STATE_DIR", &state)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "gp {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let board = |lane: &str| -> serde_json::Value {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&run_gp(&["board", "--all", "--json"])).unwrap();
+        rows.into_iter().find(|r| r["lane"] == lane).unwrap()
+    };
+
+    let wide: Vec<String> = (0..9).map(|i| format!("src/w{i}.rs")).collect();
+    let wide: Vec<(&str, usize)> = wide.iter().map(|p| (p.as_str(), 1)).collect();
+    let small: &[(&str, usize)] = &[("src/util.rs", 1)];
+    let pass: &[&str] = &["--gate", "true"];
+    let forced: &[&str] = &["--gate", "true", "--force"];
+    let red: &[&str] = &["--gate", "false", "--force"];
+    let committing_gate: &[&str] = &[
+        "--gate",
+        "echo x > src/late.rs && git add -A && git commit -qm late",
+        "--force",
+    ];
+    // (lane, declared tube, (path, added lines), close flags, effective_tube, release_valve)
+    #[rustfmt::skip]
+    #[allow(clippy::type_complexity)]
+    let cases: &[(&str, &str, &[(&str, usize)], &[&str], &str, &str)] = &[
+        ("at-line-cap", "surgical", &[("src/util.rs", 250)], pass, "surgical", "auto-pr"),
+        ("over-line-cap", "surgical", &[("tests/util.rs", 251)], pass, "surgical", "human-review"),
+        ("at-file-cap", "surgical", &wide[..8], pass, "surgical", "auto-pr"),
+        ("over-file-cap", "surgical", &wide, pass, "surgical", "human-review"),
+        ("to-ui", "surgical", &[("web/App.tsx", 1)], pass, "ui", "human-review"),
+        ("to-migration", "surgical", &[("migrations/001.sql", 1)], pass, "migration", "human-review"),
+        ("to-core", "surgical", &[("src/auth/token.rs", 1)], pass, "core", "human-review"),
+        ("never-lowered", "core", small, pass, "core", "human-review"),
+        ("no-gate", "surgical", small, &[], "surgical", "hold"),
+        ("red-gate", "surgical", small, red, "surgical", "hold"),
+        ("gate-commits", "surgical", small, committing_gate, "surgical", "hold"),
+        ("dirty", "surgical", small, forced, "surgical", "hold"),
+        ("unhygienic", "surgical", &[("src/util.orig", 1)], forced, "surgical", "hold"),
+        ("docs-only", "design", &[("docs/api.html", 1)], &[], "design", "read-only"),
+        ("docs-red-gate", "design", &[("docs/api.md", 1)], red, "design", "hold"),
+        ("docs-leak", "design", small, forced, "surgical", "hold"),
+    ];
+    for (lane, tube, files, flags, effective, valve) in cases {
+        let open: serde_json::Value =
+            serde_json::from_str(&run_gp(&["open", lane, "--tube", tube, "--json"])).unwrap();
+        let wt = PathBuf::from(open["worktree"].as_str().unwrap());
+        for (path, lines) in *files {
+            let p = wt.join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x\n".repeat(*lines)).unwrap();
+        }
+        if *lane != "dirty" {
+            git_ok(&wt, &["add", "."]);
+            git_ok(&wt, &["commit", "-qm", lane]);
+        }
+        let out = run_gp(&[&["close", lane], *flags].concat());
+        assert!(
+            out.contains(&format!(
+                "effective_tube={effective}  release_valve={valve}"
+            )),
+            "{lane}: {out}"
+        );
+        let repo_board = fs::read_dir(state.join("board")).unwrap().next().unwrap();
+        let receipt = repo_board.unwrap().path().join(lane).join("receipt.json");
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+        for v in [&receipt, &board(lane)] {
+            assert_eq!(v["effective_tube"], *effective, "{lane}");
+            assert_eq!(v["release_valve"], *valve, "{lane}");
+        }
+        // A commit made after close was never judged, so the board must drop the verdict.
+        if *lane == "at-line-cap" {
+            git_ok(&wt, &["commit", "-qm", "unjudged", "--allow-empty"]);
+            assert!(board(lane)["release_valve"].is_null());
+        }
+    }
+}
+
+#[test]
 fn embedded_assets_cold_start_and_doctor_contract() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -675,6 +768,14 @@ fn embedded_assets_cold_start_and_doctor_contract() {
     let mut embedded: Vec<String> = EMBEDDED_ASSETS.iter().map(|(p, _)| (*p).into()).collect();
     embedded.sort();
     assert_eq!(embedded, on_disk, "EMBEDDED_ASSETS drifted from repo shelf");
+    let mut catalog: Vec<String> = CATALOG
+        .iter()
+        .filter(|(n, _)| *n != "direct")
+        .map(|(n, _)| format!("skills/{n}/SKILL.md"))
+        .collect();
+    catalog.sort();
+    embedded.retain(|p| p.ends_with("/SKILL.md"));
+    assert_eq!(catalog, embedded, "every embedded skill must be selectable");
 
     // Cold-start with empty HOME + XDG_DATA_HOME and no GP_HOME must materialize all skills on disk.
     let tmp = TempDir::new().unwrap();
@@ -710,11 +811,9 @@ fn embedded_assets_cold_start_and_doctor_contract() {
     assert_eq!(dj["ok"].as_bool(), Some(true));
     let checks = dj["checks"].as_array().unwrap();
     let assets_chk = checks.iter().find(|c| c["name"] == "assets").unwrap();
+    let all_skills = format!("(embedded, {0}/{0} skills)", catalog.len());
     assert!(
-        assets_chk["detail"]
-            .as_str()
-            .unwrap()
-            .contains("(embedded, 6/6 skills)"),
+        assets_chk["detail"].as_str().unwrap().contains(&all_skills),
         "unexpected assets detail: {assets_chk}"
     );
     assert_eq!(
@@ -741,6 +840,8 @@ fn embedded_assets_cold_start_and_doctor_contract() {
             "core",
             "--role",
             "oracle",
+            "--workflow",
+            "security-audit,perf-audit",
             "--task",
             "check",
             "--print-argv",
@@ -766,6 +867,27 @@ fn embedded_assets_cold_start_and_doctor_contract() {
         .join("skills/proptest-praxis/references/rust.md");
     assert!(ref_path.is_file(), "materialized ref missing: {ref_path:?}");
     assert!(bundle.contains(&ref_path.display().to_string()));
+
+    // Audits arrive whole when named, and never ride along with a tube or path floor.
+    assert_eq!(
+        ij["workflows"],
+        serde_json::json!(["proptest-praxis", "security-audit", "perf-audit"])
+    );
+    for audit in ["security-audit", "perf-audit"] {
+        let rel = format!("skills/{audit}/SKILL.md");
+        let (_, body) = EMBEDDED_ASSETS.iter().find(|(p, _)| *p == rel).unwrap();
+        assert!(bundle.contains(body.trim_end()), "{audit} body missing");
+        for tube in TUBES {
+            let paths = s(&["web/App.tsx", "migrations/001.sql", "src/auth/token.rs"]);
+            let (_, wf) =
+                resolve_tube_workflows(Some(tube.name), None, &[], &paths, false).unwrap();
+            assert!(
+                !wf.iter().any(|w| w == audit),
+                "{} pulls {audit}",
+                tube.name
+            );
+        }
+    }
 }
 
 #[test]

@@ -71,6 +71,10 @@ pub const EMBEDDED_ASSETS: &[(&str, &str)] = &[
         include_str!("../../../skills/mutation-challenger/references/methods.md"),
     ),
     (
+        "skills/perf-audit/SKILL.md",
+        include_str!("../../../skills/perf-audit/SKILL.md"),
+    ),
+    (
         "skills/proptest-praxis/SKILL.md",
         include_str!("../../../skills/proptest-praxis/SKILL.md"),
     ),
@@ -109,6 +113,10 @@ pub const EMBEDDED_ASSETS: &[(&str, &str)] = &[
     (
         "skills/root-and-branch/references/methods.md",
         include_str!("../../../skills/root-and-branch/references/methods.md"),
+    ),
+    (
+        "skills/security-audit/SKILL.md",
+        include_str!("../../../skills/security-audit/SKILL.md"),
     ),
     (
         "skills/ui-validate/SKILL.md",
