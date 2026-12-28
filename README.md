@@ -1,121 +1,63 @@
-# Ghost Pipes (`gp`)
+# Ghost Pipes
 
-Ghost Pipes is a single-binary Rust CLI and vendor-agnostic workflow shelf that compiles task-scoped agent instructions for `claude`, `codex`, `omp`, and `agy` with zero ambient skill leakage. It tracks feature lanes (in-place or in isolated git worktrees) and seals completed work behind a deterministic diff-hygiene and post-gate Exit Lock.
+A small Rust switchboard (`gp`) for running coding agents without letting them grade their own homework or trample your open editor.
+
+Most agent setups drift toward one huge `CLAUDE.md` that dumps database, browser, and architecture rules into a ten-line fix, then takes the agent's word that the tests passed. Ghost Pipes routes each task through one of six pipes, hands the CLI agent you already use (`claude`, `codex`, `omp`, or `agy`) only the rules that fit the files it touches, runs your real test command outside the agent when it finishes, and drops the standing files back into your main checkout for review.
+
+Everything is compiled into one binary: no background daemon, no config file to adopt, and no global dotfile soup.
 
 ![Ghost Pipes architecture sheet](docs/sheets/ghost-pipes.png)
 
-## Install (1 command)
+## Install
 
 ```sh
 cargo install --git https://github.com/jaidenamari/ghost-pipes gp && gp doctor
-# Or from a local checkout:
-cargo install --path crates/gp && gp doctor
 ```
 
-All baseline rules and skills are embedded in the `gp` binary and auto-materialized on first run to `$XDG_DATA_HOME/ghost-pipes/assets/<version>-<hash>/` (or `~/.local/share/ghost-pipes/assets/<version>-<hash>/`), so every harness receives real on-disk `SKILL.md` and `references/*.md` paths with no separate setup. Set `GP_HOME` or place files under `~/.local/share/ghost-pipes/` to override.
+From a local clone, run `cargo install --path crates/gp && gp doctor`.
 
-## Quick Start: In-Place Branch Pilot (Monorepos with `node_modules` / `.env`)
-
-Use `--in-place` when staying in a warm checkout that already has `node_modules`, build caches, or gitignored `.env` files:
+## A normal run
 
 ```sh
-# 1. Start tracking your current feature branch checkout
-gp open my-task --in-place --tube surgical --goal "Fix billing edge case"
+# 1. Open an isolated worktree lane so your main editor stays untouched
+gp open fix-billing --tube core --goal "Close concurrent delete race"
 
-# 2. Launch your preferred harness imbued with the right tube + path-floor skills
-gp imbue --harness claude --tube surgical --for api/src/billing.ts --task "Fix billing edge case"
-# Also works with: --harness codex | --harness omp | --harness agy
+# 2. Build with one agent, then challenge the diff with a separate critic
+gp imbue --harness claude --tube core --role builder --cwd ~/.gp/worktrees/<repo>/fix-billing --task "Close concurrent delete race"
+gp imbue --harness codex  --tube core --role critic  --cwd ~/.gp/worktrees/<repo>/fix-billing --task "Try to break the fix"
 
-# 3. Record stage checkpoints and verify diff hygiene anytime
-gp stage my-task build --role builder --note "edge case fixed"
-gp hygiene --base HEAD~1
-
-# 4. Seal the lane behind Exit Lock (checks hygiene, post-gate tree cleanliness, and gate exit)
-gp close my-task --in-place --gate "npm test"
+# 3. Run your real test suite and drop every changed file back into your main checkout
+gp close fix-billing --gate "npm test" --surface --remove-worktree
 ```
 
-## Quick Start: Isolated Worktree Lane
+After `gp close --surface`, your primary checkout sits on the lane branch with every modified, added, and deleted file unstaged in your IDE's commit window—one flat review instead of a stack of agent commits. The verified commit stays saved at `refs/gp/verified/fix-billing` until you commit your own.
 
-Use worktree lanes (the default, without `--in-place`) for clean parallel tasks or repos where lightweight checkouts build quickly:
+If you are working in a heavy monorepo and want to stay in your warm checkout, pass `--in-place` to `gp open` and `gp close`. If you are stacking one feature branch on top of another, pass `--base <branch>` so diff checks only judge the new work.
 
-```sh
-gp open fix-parser --tube core --role builder --harness claude --goal "Harden frame decoder"
-gp board --all
-gp close fix-parser --gate "cargo test" --remove-worktree
-```
+## The six pipes
 
-### Stacked lanes and one-window review
-
-`--base <ref>` starts a new lane branch at a parent branch or commit instead of `HEAD`. Hygiene, diff counts, and the release valve then cover only the lane's own commits. The base must stay an ancestor of the lane, so after rebasing one, re-run `gp open` with the new `--base` and `--force`.
-
-`gp surface`, or `gp close --surface`, brings a closed lane into the primary working tree for review in an IDE commit window:
-
-```sh
-gp open parser-errors --base gp/fix-parser --tube surgical
-gp close parser-errors --gate "cargo test" --surface --remove-worktree
-```
-
-The primary working tree is now on `gp/parser-errors` at the base commit. Every modified, added, and deleted file is an unstaged change. The verified commit and its message stay at `refs/gp/verified/parser-errors`, recorded under `surfaced` in `lane.json`; to restore the branch to it, run `git reset --hard refs/gp/verified/parser-errors`, which discards any review edits.
-
-Surfacing checks everything before it changes anything, and a checkout that still fails puts both worktrees back. It refuses if:
-
-- the primary or lane working tree has uncommitted or untracked files, or an ignored file sits where the lane adds one;
-- the branch has moved, left its base, or is already surfaced;
-- a locked, missing, or unrelated worktree has the branch checked out;
-- the lane changes a submodule, whose commit an unstaged diff cannot hold.
-
-Open lanes, failed gates, and receipts closed dirty or with failed hygiene need `gp surface --force`.
-
-> **Tip for worktrees with `.env` files:** copy or symlink your local `.env` into the new worktree (`~/.gp/worktrees/<repo>/<lane>`); `gp close --remove-worktree` refuses to remove a worktree that still contains `.env`, `.key`, `.pem`, `.db`, or other non-cache gitignored files.
-
-## Six Control Tubes & Roles
-
-| Tube | Name | Tier | Skills | Stages |
-| --- | --- | --- | --- | --- |
-| `00` | `design` | Tier-0 Read-Only | `write-plans` | `intake -> design -> human-gate -> spec` |
-| `01` | `discovery` | Tier-0 Read-Only | `write-plans` | `intake -> scout -> verify -> report` |
-| `02` | `surgical` | Tier-1 Fast Loop | `direct` (+ floors) | `intake -> oracle -> build -> verify` |
-| `03` | `ui` | Visual Fidelity | `ui-validate` (+ floors) | `intake -> mock -> human-gate -> oracle -> build -> verify` |
-| `04` | `core` | Property & Falsifier Swarms | `write-plans, proptest-praxis, mutation-challenger, root-and-branch` (+ floors) | `intake -> spec -> oracle -> build -> verify -> critic` |
-| `05` | `migration` | Schema & Round-Trip | `real-boundary, root-and-branch` (+ floors) | `intake -> generate -> apply -> roundtrip -> sync` |
-
-- **`direct`:** the universal worker laws in `baseline/WORKER.md` alone, with no extra skill.
-- **Migration round trip:** `migration` lanes close only after a live `up -> down -> up` on a disposable database of the target engine, with identical columns, constraints, indexes, and data invariants. The tube writes this rule into every bundle.
-- **Monotonic path floors (`--for <paths>` / `--diff <rev>`):** `recommended_tube` follows `core > migration > ui > surgical`, adding `ui-validate` for UI files and `real-boundary` for migrations, services, Dockerfiles, CI pipelines, and PTY code (bypass with `--exact`). CI pipeline files (`.github/workflows/`, `.gitlab-ci.yml`, `Jenkinsfile`, `.circleci/`, and similar) always resolve to `core`.
-- **Disjoint roles on `--tube core`:** pass `--role <author|oracle|builder|critic>` (`spec` aliases `author`) so each worker receives only its lane skills (`author`: `write-plans`, `oracle`: `proptest-praxis`, `builder`: `proptest-praxis, root-and-branch`, `critic`: `mutation-challenger`).
-- **Opt-in audits (`--workflow security-audit`, `--workflow perf-audit`):** refutation-first checklists where every finding carries a reproduction or a measurement. No tube or path floor adds them; name them explicitly, for example `gp open api-audit --tube discovery --workflow security-audit`.
-
-## Exit Lock & `gp trash` Safety Net
-
-`gp close` stamps `tree_sha` (`HEAD^{tree}` when clean) and 4-state `gate_status` (`passed | failed | skipped | unavailable`) into `receipt.json`, re-verifying status and `HEAD^{tree}` *after* `--gate` runs. Without `--force`, it refuses uncommitted/`skip-worktree`/gate-mutated edits, failed `gp hygiene` (bare `TODO`/`FIXME`, scratch `*.bak|orig|tmp`, invalid `--base`, or non-gitignored `CLAUDE.md != @AGENTS.md`), failed gates, non-doc edits on Tier-0 read-only tubes (`design`/`discovery`), or re-closing.
-
-`--remove-worktree` never runs permanent `rm -rf`: it moves the worktree to `~/.gp/trash/` only after verifying it is unlocked, clean (zero uncommitted or `skip-worktree` edits), merged (ancestor or squash/rebase tree-equivalent), and free of non-cache gitignored files (allowing only regenerable caches like `target/` or `node_modules/` with zero `.env`/key/local/db files inside, listing exact blocking paths otherwise). `--discard-worktree` waives these checks except the lock. Inspect or purge trashed worktrees anytime:
-
-```sh
-gp trash list
-gp trash empty
-```
-
-### Release valve
-
-Workers commit in their lane and never push. `gp close` tells the orchestrator what may happen next by stamping two fields into `receipt.json`, also shown by `gp close` and `gp board --all`:
-
-- `effective_tube`: the declared tube, raised to whatever the diff touches (`core > migration > ui > surgical`) and never lowered.
-- `release_valve`:
-
-| `release_valve` | When | Orchestrator action |
+| Pipe | What it is for | What the agent gets |
 | --- | --- | --- |
-| `auto-pr` | Gate passed, `effective_tube` is `surgical`, at most 8 files and 250 changed lines, no binary files | After an independent critic pass, push and open or update the PR |
-| `human-review` | Gate passed, but the tube is `ui`, `core`, or `migration`, the diff is over either limit, or it changes a binary file | Open a draft or stacked PR for a person to review |
-| `read-only` | `design` or `discovery` lane that touched only docs; a gate is optional | Nothing to release |
-| `hold` | Dirty or gate-modified tree, failed hygiene, code edits on a read-only tube, or no passing `--gate` | Do not push |
+| `design` | Architecture notes and drawings; refuses code edits | Plan structure (`write-plans`) |
+| `discovery` | Read-only scouting and bug hunts; refuses code edits | Plan structure (`write-plans`) |
+| `surgical` | Small, well-scoped fixes where speed matters | Universal worker laws only |
+| `ui` | Pages, styles, and layouts | Live headless browser layout checks (`ui-validate`) |
+| `core` | Domain logic, parsers, concurrency, and state machines | Plans, property models, mutation probes, and sibling bug sweeps |
+| `migration` | Schema changes and data backfills | Real database checks (`real-boundary`), sibling sweeps, and a required live `up -> down -> up` round-trip |
 
-The verdict covers exactly `base_sha..head_sha`. Commits that were on the branch before `gp open` are not judged, so open the PR against `base_sha`'s branch. The board drops the verdict once `HEAD` moves past the receipt.
+- **Automatic escalation:** if an agent in a lighter pipe edits UI, migrations, services, or CI workflows, Ghost Pipes raises the bar automatically to match what was touched.
+- **Disjoint roles:** on `core`, `--role` (`author`, `oracle`, `builder`, `critic`) splits responsibilities so the critic only receives falsification rules and never inherits the builder's blind spots.
+- **Opt-in audits:** `--workflow security-audit` and `--workflow perf-audit` stay off unless requested, and require a live reproduction or measurement for every finding.
 
-## Architecture & Reference
+## What `gp close` checks
 
-Run `gp --skill` for the full command reference, or view the [architecture sheet](docs/sheets/ghost-pipes.html) ([PNG](docs/sheets/ghost-pipes.png)).
+- **Tests after the last edit:** runs your `--gate` command out-of-band and checks the git tree hash afterward, so a last-second edit cannot slip past a green run.
+- **Diff hygiene:** rejects bare `TODO` or `FIXME` markers, `.bak`/`.orig`/`.tmp` scratch files, code edits on read-only pipes, and runaway test bloat.
+- **Safe worktree cleanup:** `--remove-worktree` moves the worktree to `~/.gp/trash` instead of deleting it, and refuses if a local `.env`, key, or database file is still inside.
+- **Release signal:** marks each closed lane as `auto-pr` (small clean surgical fix), `human-review` (larger diff, binary file, or `ui`/`core`/`migration` work), `read-only`, or `hold`.
 
-## License
+## Reference & license
 
-Dual-licensed under MIT (`LICENSE-MIT`) or Apache-2.0 (`LICENSE-APACHE`). See `UPSTREAM.md` for vendored skill provenance and attribution.
+Run `gp --help` for commands and `gp --skill` for the full reference.
+
+Dual-licensed under MIT (`LICENSE-MIT`) or Apache-2.0 (`LICENSE-APACHE`). See `UPSTREAM.md` for skill provenance and attribution.

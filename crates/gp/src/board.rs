@@ -400,14 +400,13 @@ fn allocate_worktree_dir(
     } else if short_lane.join(".git").exists() {
         repo_identity(&short_lane).ok().map(|i| i.common_git_dir)
             != Some(ident.common_git_dir.clone())
-    } else if short_parent.is_dir() {
-        subdirs(&short_parent).ok().into_iter().flatten().any(|d| {
-            d.join(".git").exists()
-                && repo_identity(&d).ok().map(|i| i.common_git_dir)
-                    != Some(ident.common_git_dir.clone())
-        })
     } else {
-        false
+        short_parent.is_dir()
+            && subdirs(&short_parent).ok().into_iter().flatten().any(|d| {
+                d.join(".git").exists()
+                    && repo_identity(&d).ok().map(|i| i.common_git_dir)
+                        != Some(ident.common_git_dir.clone())
+            })
     };
 
     let parent = if owned_by_other {
