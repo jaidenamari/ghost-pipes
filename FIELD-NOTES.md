@@ -49,10 +49,12 @@ Agent-written unit and E2E suites tend to fail in two opposite ways: verbose wra
 - **Exhaust small finite grids before rolling dice:** if a flag/state matrix has under ~2,000 fast combinations, enumerate all of them deterministically.
 - **Challenge the suite in `/tmp`:** copy the tree into `/tmp` (`tar --exclude=./.git`) and inject a handful of realistic 1–3 line coupling slips (`<` vs. `<=`, unforwarded flags, partial rollback state). If the suite stays green on a bug that changes real public behavior, tighten the test rather than chasing line coverage.
 
-### 3. Two Barrels on Bigger Reviews (`swarm/break-and-cut.js`)
-If you tell a review swarm *"find bugs; ignore style,"* 4,000 lines of dead prototype scaffolding will sail through review untouched. Run two explicit passes across vendors:
+### 3. Two Barrels on Bigger Reviews, One Engine for Every Review (`swarm/break-and-cut.js` + `code-review`)
+If you tell a review swarm *"find bugs; ignore style,"* 4,000 lines of dead prototype scaffolding will sail through review untouched. On our own branches (`self`), run two explicit passes across vendors:
 - **Break-It (3x skeptic refutation):** hunt reachable state, concurrency, numerical, allocation, or security bugs—then make three independent skeptics try to disprove every candidate against real callers so hallucinated edge cases get dropped.
 - **Subtractive Scalpel (2x defense check):** hunt orphaned prototypes, premature next-PR plumbing, pass-through wrappers, and redundant test ceremony that can be deleted or co-located without losing shipped behavior.
+
+The same refutation engine covers the other two directions review traffic flows. On a teammate's PR (`peer`), holster the Scalpel and run only the bug barrel, then draft surviving bugs in plain teammate voice checked by deterministic prose rules. On inbound comments against our PR (`claims`), three verifiers check each comment's premises against code and history before anyone writes a fix or a rebuttal: confident reviewers, human or Copilot, are wrong often enough to be worth refuting and right often enough to never dismiss unread.
 
 ### 4. `Spike -> Forge` Cadence (And Never Outsourcing Your Senses)
 Exploratory spikes and production commits want opposite physics:
@@ -63,3 +65,25 @@ Exploratory spikes and production commits want opposite physics:
 If a long-lived agent session is coordinating work across repositories:
 - Keep coding runbooks on demand (`~/.omp/agent/skills`, `~/.claude/skills`, `~/.codex/skills`, or per-worker `--add-dir` on `agy`) rather than injecting them globally into every persistent chat turn.
 - Keep raw multi-file edits and 60 KB tool dumps inside worktree workers or short filter scripts so the coordinating mind keeps clean headroom for architecture, taste, and conversation.
+
+### 6. Solo or Spawn
+A pile of twenty red failures looks like twenty tasks. The 20-file coupling test showed how often it is one: when failures share a mechanism, parallel Builders each patch their own file locally, and the branch collects divergent workarounds instead of one root-cause fix.
+
+Before fanning out, ask: *"Could one edit fix all of these?"*
+- **Shared mechanism → Solo.** Use 1 Builder on the root cause plus 1 independent, patch-blind Oracle. The fix is one diff; the proof is the whole red pile going green at once.
+- **Disjoint work → Spawn.** Fan out parallel workers for independent Finding and Refutation (they read, they don't write), or for genuinely disjoint subsystems that share no files and no mechanism.
+- **Unsure → Find first.** One cheap pass grouping failures by stack frame or first divergent assertion usually answers the question before any Builder starts.
+
+---
+
+## Skill Shelf by Moment
+
+| Moment | Load |
+|---|---|
+| Before Turn 1 of any test-writing slice | `test-economy`, `proptest-praxis` |
+| Hardening an all-green suite | `mutation-challenger`, `proptest-campaign` |
+| Fixing a bug class, not one instance | `root-and-branch` |
+| Seams mocks cannot see (PTY, OS, services, migrations, browsers) | `real-boundary`, `ui-validate` |
+| Evidence-first audits | `security-audit`, `perf-audit` |
+| Reviewing our branch, a teammate's PR, or inbound comments | `code-review` + `swarm/break-and-cut.js` |
+| Writing for agents and maintainers | `write-plans`, `write-agent-prompts`, `write-reports` |

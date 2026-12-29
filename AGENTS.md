@@ -16,7 +16,7 @@ Small read-only Rust diff-gate (`gp`), live-read skill shelf, and cross-vendor S
 | --- | --- |
 | `FIELD-NOTES.md` | Working heuristics distilled from `agent-skills`, `herdr`, `deslop-please`, and production scars |
 | `skills/<name>/SKILL.md` | Live-read workflow skills + `references/*.md` (never compiled into `gp`) |
-| `swarm/break-and-cut.js` | Two-barrel cross-vendor SwarmBase review deck (3x Break-It + 2x Subtractive Scalpel) |
+| `swarm/break-and-cut.js` | Three-mode cross-vendor SwarmBase review engine: `self` (3x Break-It + 2x Subtractive Scalpel), `peer` (bug-only teammate review), `claims` (inbound comment verification) |
 | `crates/gp` | Read-only Rust diff-gate and skill linker (`gp gate`, `gp link`, `gp doctor`) |
 | `UPSTREAM.md` | Pinned upstream provenance and MIT attribution |
 
