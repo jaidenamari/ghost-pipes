@@ -2,14 +2,17 @@
 
 ## Vendored Skills (`inanna-malick/agent-skills`)
 
-The following workflow skills and their `references/*.md` guides are vendored verbatim from [github.com/inanna-malick/agent-skills](https://github.com/inanna-malick/agent-skills):
+The following workflow skills and their `references/*.md` guides are vendored from [github.com/inanna-malick/agent-skills](https://github.com/inanna-malick/agent-skills):
 
 - `skills/proptest-praxis/`
 - `skills/mutation-challenger/`
+- `skills/proptest-campaign/`
 - `skills/root-and-branch/`
 - `skills/write-plans/`
+- `skills/write-agent-prompts/`
+- `skills/write-reports/`
 
-**Pinned upstream commit:** `e148f75e91f240f6715d96e8994288c736eb4e8f`
+**Pinned upstream commit:** `9b56ebad0fd5482e1214141d67eeef7ce8797028`
 
 ### Upstream License
 
@@ -36,8 +39,3 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
-
-## Design Inspiration & Credits
-
-- **Inanna Malick** (`agent-skills`): refinement-mapping property testing, mutation adequacy closure, root-and-branch defect sweeps, and cold-executor planning methods.
-- **Software engineering craft**: promise-based test discipline, single-table-per-fact `AGENTS.md` contracts, and mechanical diff hygiene gates.

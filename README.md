@@ -2,64 +2,47 @@
 
 # Ghost Pipes
 
-A small Rust switchboard (`gp`) for running coding agents without letting them grade their own homework or trample your open editor.
+A small Rust diff-gate (`gp`), live-read skill shelf, and cross-vendor SwarmBase deck for running coding agents without letting them grade their own homework, scatter single-type micro-files, or pull you into maintaining a giant CLI switchboard.
 
-Most agent setups drift toward one huge `CLAUDE.md` that dumps database, browser, and architecture rules into a ten-line fix, then takes the agent's word that the tests passed. Ghost Pipes routes each task through one of six pipes, hands the CLI agent you already use (`claude`, `codex`, `omp`, or `agy`) only the rules that fit the files it touches, runs your real test command outside the agent when it finishes, and drops the standing files back into your main checkout for review.
+Most agent harnesses fail at the wrong end of the pipe: they wrap the agent CLI in a thick orchestrator, stuff 60 KB of markdown instructions into token zero, and trust the same model that wrote `src/` to write and judge `tests/`. Frontier models have strong gravity toward defensive wrapper classes, tiny pass-through files, and never deleting dead prototype code. Lecturing them at token zero wears off long before the branch is done.
 
-Everything is compiled into one binary: no background daemon, no config file to adopt, and no global dotfile soup.
+Ghost Pipes stays out of agent wrapping and shadow state directories altogether. You run the CLI agents you already use (`omp`, `agy`, `claude`, `codex`) directly in standard `git worktree`s, keep skills and review scripts as plain editable files on disk (never compiled into the binary with `include_str!`), and let a tiny read-only Rust binary (`gp`) check the diff at the exit muzzle.
 
-![Ghost Pipes architecture sheet](docs/sheets/ghost-pipes.png)
+Read **[FIELD-NOTES.md](FIELD-NOTES.md)** for the working heuristics behind this setup—patch-blind oracles, executable reference models over wrapper theater, `Spike -> Forge` cadence, and two-barrel review.
 
 ## Install
 
 ```sh
-cargo install --git https://github.com/jaidenamari/ghost-pipes gp && gp doctor
+cargo install --path crates/gp && gp link && gp doctor
 ```
 
-From a local clone, run `cargo install --path crates/gp && gp doctor`.
+`gp link` symlinks `skills/*` directly from your checkout into `~/.omp/agent/skills`, `~/.claude/skills`, and `~/.codex/skills` (leaving `~/.gemini/config/` untouched so persistent `agy acp` sessions keep clean KV caches; pass `--add-dir <path-to-ghost-pipes>/skills` when launching ephemeral `agy` workers). Edit any skill or SwarmBase script in place—there is nothing to recompile.
 
-## A normal run
+## How a slice runs
+
+Start both sides from `<base>` plus the brief across different model families so the Oracle writes expected laws before seeing the Builder's patch:
 
 ```sh
-# 1. Open an isolated worktree lane so your main editor stays untouched
-gp open fix-billing --tube core --goal "Close concurrent delete race"
+# 1. Patch-Blind Oracle in a worktree off <base> (tests/ only — loads proptest-praxis + mutation-challenger)
+gp gate --role oracle --base main --cwd ~/.herdr/worktrees/my-repo/fix-race-oracle
 
-# 2. Build with one agent, then challenge the diff with a separate critic
-gp imbue --harness claude --tube core --role builder --cwd ~/.gp/worktrees/<repo>/fix-billing --task "Close concurrent delete race"
-gp imbue --harness codex  --tube core --role critic  --cwd ~/.gp/worktrees/<repo>/fix-billing --task "Try to break the fix"
+# 2. Builder in a worktree off <base> (src/ only — zero test files touched)
+gp gate --role builder --base main --cwd ~/.herdr/worktrees/my-repo/fix-race
 
-# 3. Run your real test suite and drop every changed file back into your main checkout
-gp close fix-billing --gate "npm test" --surface --remove-worktree
+# 3. Bring tests/ and src/ together at the exit gate (lane check, micro-file & diff size check, deslop-please delta, native tests)
+gp gate --role full --base main --cmd "cargo test" --cwd ~/.herdr/worktrees/my-repo/fix-race
 ```
 
-After `gp close --surface`, your primary checkout sits on the lane branch with every modified, added, and deleted file unstaged in your IDE's commit window—one flat review instead of a stack of agent commits. The verified commit stays saved at `refs/gp/verified/fix-billing` until you commit your own.
+For larger diffs or spikes graduating to permanent code (`Spike -> Forge`), run **`swarm/break-and-cut.js`** on SwarmBase to pair a 3x cross-vendor bug-refutation pass with a 2x Subtractive Scalpel that hunts dead scaffolding, pass-through wrappers, and redundant test ceremony.
 
-If you are working in a heavy monorepo and want to stay in your warm checkout, pass `--in-place` to `gp open` and `gp close`. If you are stacking one feature branch on top of another, pass `--base <branch>` so diff checks only judge the new work.
+## What lives here
 
-## The six pipes
+- **`FIELD-NOTES.md`** — Craft notes and heuristics distilled from Inanna Malick's `agent-skills`, Astra's `herdr` / `deslop-please`, and real-world agent wrecks.
+- **`crates/gp/`** — Small read-only Rust diff-gate and skill linker (`gp gate`, `gp link`, `gp doctor`).
+- **`skills/`** — Live-read skill shelf (`proptest-praxis`, `mutation-challenger`, `proptest-campaign`, `root-and-branch`, `write-plans`, `write-agent-prompts`, `write-reports`, `ui-validate`, `real-boundary`, `security-audit`, `perf-audit`).
+- **`swarm/break-and-cut.js`** — Two-barrel cross-vendor SwarmBase audit (3x Break-It + 2x Subtractive Scalpel).
+- **`UPSTREAM.md`** — Provenance and MIT license attribution for vendored `inanna-malick/agent-skills`.
 
-| Pipe | What it is for | What the agent gets |
-| --- | --- | --- |
-| `design` | Architecture notes and drawings; refuses code edits | Plan structure (`write-plans`) |
-| `discovery` | Read-only scouting and bug hunts; refuses code edits | Plan structure (`write-plans`) |
-| `surgical` | Small, well-scoped fixes where speed matters | Universal worker laws only |
-| `ui` | Pages, styles, and layouts | Live headless browser layout checks (`ui-validate`) |
-| `core` | Domain logic, parsers, concurrency, and state machines | Plans, property models, mutation probes, and sibling bug sweeps |
-| `migration` | Schema changes and data backfills | Real database checks (`real-boundary`), sibling sweeps, and a required live `up -> down -> up` round-trip |
+## License
 
-- **Automatic escalation:** if an agent in a lighter pipe edits UI, migrations, services, or CI workflows, Ghost Pipes raises the bar automatically to match what was touched.
-- **Disjoint roles:** on `core`, `--role` (`author`, `oracle`, `builder`, `critic`) splits responsibilities so the critic only receives falsification rules and never inherits the builder's blind spots.
-- **Opt-in audits:** `--workflow security-audit` and `--workflow perf-audit` stay off unless requested, and require a live reproduction or measurement for every finding.
-
-## What `gp close` checks
-
-- **Tests after the last edit:** runs your `--gate` command out-of-band and checks the git tree hash afterward, so a last-second edit cannot slip past a green run.
-- **Diff hygiene:** rejects bare `TODO` or `FIXME` markers, `.bak`/`.orig`/`.tmp` scratch files, code edits on read-only pipes, and runaway test bloat.
-- **Safe worktree cleanup:** `--remove-worktree` moves the worktree to `~/.gp/trash` instead of deleting it, and refuses if a local `.env`, key, or database file is still inside.
-- **Release signal:** marks each closed lane as `auto-pr` (small clean surgical fix), `human-review` (larger diff, binary file, or `ui`/`core`/`migration` work), `read-only`, or `hold`.
-
-## Reference & license
-
-Run `gp --help` for commands and `gp --skill` for the full reference.
-
-Dual-licensed under MIT (`LICENSE-MIT`) or Apache-2.0 (`LICENSE-APACHE`). See `UPSTREAM.md` for skill provenance and attribution.
+Dual-licensed under MIT and Apache 2.0. Vendored skills under `skills/` carry their upstream MIT license as documented in `UPSTREAM.md`.

@@ -1,6 +1,6 @@
 [package]
 name = "gp"
-description = "Ghost Pipes: vendor-agnostic workflow shelf, switchboard, and CLI imbuer"
+description = "Ghost Pipes: read-only diff gate and live-read skill linker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

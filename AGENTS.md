@@ -1,6 +1,6 @@
 # Ghost Pipes
 
-Vendor-agnostic arcane workflow shelf and deterministic `gp` switchboard & CLI imbuer.
+Small read-only Rust diff-gate (`gp`), live-read skill shelf, and cross-vendor SwarmBase audit deck.
 
 ## Commands
 
@@ -8,23 +8,20 @@ Vendor-agnostic arcane workflow shelf and deterministic `gp` switchboard & CLI i
 | --- | --- |
 | Build release | `cargo build --release` |
 | Test & lint | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` |
-| Self-hygiene | `cargo run --release -- hygiene` |
-| Install local | `rm -f ~/.local/bin/gp && install -m 0755 target/release/gp ~/.local/bin/gp && codesign -f -s - ~/.local/bin/gp` |
+| Install local | `rm -f ~/.local/bin/gp && install -m 0755 target/release/gp ~/.local/bin/gp && codesign -f -s - ~/.local/bin/gp && ~/.local/bin/gp link && ~/.local/bin/gp doctor` |
 
 ## Layout
 
 | Path | Owns |
 | --- | --- |
-| `baseline/WORKER.md` | Universal worker laws imbued on every task (`<= 28` lines) |
-| `skills/<name>/SKILL.md` | Composable workflow skills + `references/*.md` |
-| `templates/AGENTS.md` | Starter repo contract (`@AGENTS.md` convention) |
-| `crates/gp` | Single-binary `gp` CLI (`skill`, `workflows`, `imbue`, `open`, `stage`, `board`, `close`, `surface`, `trash`, `hygiene`, `doctor`) |
+| `FIELD-NOTES.md` | Working heuristics distilled from `agent-skills`, `herdr`, `deslop-please`, and production scars |
+| `skills/<name>/SKILL.md` | Live-read workflow skills + `references/*.md` (never compiled into `gp`) |
+| `swarm/break-and-cut.js` | Two-barrel cross-vendor SwarmBase review deck (3x Break-It + 2x Subtractive Scalpel) |
+| `crates/gp` | Read-only Rust diff-gate and skill linker (`gp gate`, `gp link`, `gp doctor`) |
 | `UPSTREAM.md` | Pinned upstream provenance and MIT attribution |
 
-## Laws
+## Craft
 
-- **One clean tree (`ΔConcepts <= 0`)**: Extend existing modules instead of spawning parallel files. Keep `crates/gp` compact and test-to-source byte ratio `<= 0.55:1`.
-- **Promise-based tests**: Every test guards a named contract against a plausible breaking edit; no happy-path padding or mock theater.
-- **Rust craft**: Forbid `unsafe`, zero `unwrap()`/`expect()` in library/CLI error paths, clean `fmt` + `clippy -D warnings`.
-- **Hygiene**: `CLAUDE.md` stays `@AGENTS.md`; zero bare `TODO`/`FIXME`, scratch files, private names, or `Co-Authored-By` trailers. Keep state-frame comments per `baseline/WORKER.md`.
-- **Local git only**: Never push without explicit instruction; keep repo-local author configured.
+- **Keep `crates/gp` small enough to read over tea**: zero `include_str!` embedded prompts, zero `.gp` shadow state directories, zero agent-CLI wrappers, and zero destructive git mutations.
+- **Rust quality**: `unsafe_code = "forbid"`, no `unwrap()` / `expect()` in non-test paths, clean `cargo fmt` + `clippy::pedantic` + `deslop-please`.
+- **Hygiene**: `CLAUDE.md` stays `@AGENTS.md`; no bare `TODO`/`FIXME`, private names, or `Co-Authored-By` trailers.
