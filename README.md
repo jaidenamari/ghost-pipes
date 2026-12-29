@@ -1,3 +1,5 @@
+![Ghost pipes, small white flowers with bowed heads, glowing in the dark among dead leaves](docs/headers/family.jpg)
+
 # Ghost Pipes
 
 A small Rust switchboard (`gp`) for running coding agents without letting them grade their own homework or trample your open editor.

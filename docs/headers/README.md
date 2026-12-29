@@ -1,0 +1,4 @@
+The README header and three spares, 2400 by 800. Real photographs of ghost pipes (Monotropa uniflora) from Wikimedia Commons, darkened so the only light comes from the flowers. All public domain or CC0, so no credit is needed; here it is anyway.
+- `family.jpg` and `family-in-dots.png`: Jasper Shide, CC0. https://commons.wikimedia.org/wiki/File:Monotropa_uniflora_-_Ghost_Pipe_(6-04-23)_02.jpg
+- `crowd.jpg`: Glacier National Park (NPS), public domain. https://commons.wikimedia.org/wiki/File:Monotropa_uniflora,_Indian_Pipe_or_Ghost_Pipe_(20920322011).jpg
+- `one-flower.jpg`: USGS Bee Inventory and Monitoring Lab, public domain. https://commons.wikimedia.org/wiki/File:Monotropa_uniflora,_Ghost_Pipe,_Howard_County,_Md,_Helen_Lowe_Metzman_2019-10-23-18.46.02_ZS_PMax_UDR-Recovered_(49740263627).jpg
